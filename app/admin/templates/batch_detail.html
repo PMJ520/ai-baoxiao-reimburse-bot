@@ -1,6 +1,7 @@
 {% extends "base.html" %}{% block body %}
 <h1>{{ b.title or ('批次 #' ~ b.id) }}</h1>
 <div class="sub"><a href="/admin/batches">← 返回列表</a></div>
+<p>本批消费时间：{{ b.period_start.strftime('%Y-%m-%d') if b.period_start else '未设置' }} 至 {{ b.period_end.strftime('%Y-%m-%d') if b.period_end else '未设置' }}（含首尾当天）</p>
 {% if saved %}<div class="err" style="background:var(--ok-soft);color:var(--ok)">已保存</div>{% endif %}
 {% if msg %}<div class="err">{{ msg }}</div>{% endif %}
 {% if b.status == 'void' %}<div class="panel" style="padding:16px">此草稿已作废，仅供查看。记录和原件保留，材料可以重新整理。</div>
@@ -50,11 +51,20 @@
 </form>{% endif %}</div>
 <div class="stats">
   <div class="stat"><div class="n">{{ items|length }}</div><div class="k">候选条目</div></div>
-  <div class="stat"><div class="n money">{{ '%.2f'|format(total) }}</div><div class="k">实付合计</div></div>
+  <div class="stat"><div class="n money">{{ '%.2f'|format(total) }}</div><div class="k">已纳入费用合计</div></div>
   <div class="stat"><div class="n money">{{ '%.2f'|format(inv_total) }}</div><div class="k">有发票部分</div></div>
   <div class="stat"><div class="n money">{{ '%.2f'|format(total - inv_total) }}</div><div class="k">需替票</div></div>
   <div class="stat"><div class="n">{{ batch_tag(b.status)|safe }}</div><div class="k">状态</div></div>
 </div>
+{% if invoice_check %}<div class="panel"><div class="hd">发票金额去向（当前资料库）</div>
+<p style="padding:12px">票面合计 {{ '%.2f'|format(invoice_check.invoice_pool_total) }} 元，剩余可用 {{ '%.2f'|format(invoice_check.invoice_available_total) }} 元；本批已纳入发票覆盖 {{ '%.2f'|format(invoice_check.invoice_included) }} 元，尚未纳入本批 {{ '%.2f'|format(invoice_check.invoice_not_included) }} 元。<br>
+待确认支付记录 {{ '%.2f'|format(invoice_check.pending_payment_total) }} 元，仅行程记录 {{ '%.2f'|format(invoice_check.pending_trip_total) }} 元（歧义行程不重复累加）。<br>
+{{ invoice_check.scope_note }}{% if invoice_check.unknown_invoice_count %}<br>另有 {{ invoice_check.unknown_invoice_count }} 张发票金额未识别，请订正后重新核对。{% endif %}</p>
+<table><thead><tr><th>发票原件</th><th>票面金额</th><th>剩余可用</th><th>本批已纳入</th><th>待确认关联</th><th>未分配给纳入或待确认费用</th></tr></thead><tbody>
+{% for inv in invoice_check.invoices %}<tr><td><a href="/admin/documents/{{ inv.id }}">{{ inv.filename }}</a></td>
+<td>{{ '%.2f'|format(inv.amount) if inv.amount is not none else '待补' }}</td>
+<td>{{ '%.2f'|format(inv.available_amount) }}</td><td>{{ '%.2f'|format(inv.included) }}</td><td>{{ '%.2f'|format(inv.pending) }}</td><td>{{ '%.2f'|format(inv.unassigned) }}{% if inv.overallocated %}<br>关联超过可用金额 {{ '%.2f'|format(inv.overallocated) }} 元，请重新核对{% endif %}</td></tr>{% endfor %}
+</tbody></table></div>{% endif %}
 <div class="panel"><div class="hd">台账抬头</div>
 {% if batch_editable(b.status) %}<form method="post" action="/admin/batches/{{ b.id }}/people" style="padding:16px;display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap">
   <div><label class="hint">需求人</label><br><input name="requester" value="{{ b.requester or '' }}" style="width:130px"></div>

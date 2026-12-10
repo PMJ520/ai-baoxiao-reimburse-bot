@@ -305,7 +305,9 @@ def _on_text(channel, session, conv, msg):
                 awaiting="switch_batch")
             return channel.send_text(
                 msg.chat_id,
-                "当前还有一批没走完。要放弃它、改整理新的时间范围吗？"
+                (f"当前还有一批没走完。新的消费时间：{cmd['period'][0]:%Y-%m-%d} 至 {cmd['period'][1]:%Y-%m-%d}。"
+                 if cmd.get("period") else "当前还有一批没走完。") +
+                "要放弃当前批次、改整理新的时间范围吗？"
                 "回「放弃」作废旧草稿并整理新的，回「继续当前批次」保留旧草稿。")
         return _organize(channel, session, conv, msg, cmd.get("period"))
     if c == S.CMD_CONFIRM:
@@ -424,15 +426,23 @@ def _organize(channel, session, conv, msg, period):
                             title=f"{start:%Y-%m-%d} ~ {end:%Y-%m-%d}", platform=channel.name)
     conv.batch_id = b.id
     su = rec["summary"]
+    from ..services.material_check import lines as check_lines
     if not rec["candidates"]:
         S.reset(session, conv)
+        if rec["invoices"]:
+            return channel.send_post(msg.chat_id, "未找到消费记录", [
+                f"本批消费时间：{start:%Y-%m-%d} 至 {end:%Y-%m-%d}",
+                *check_lines(rec["invoice_check"]),
+                "这段时间没有可整理的支付或行程记录；请核实范围、补传材料后重新整理。"])
         return channel.send_text(
             msg.chat_id, f"{start:%m月%d日} 到 {end:%m月%d日} 这段时间我这儿没有支付记录，"
                          f"确认一下时间范围？")
 
-    lines = [f"已收到 {su['n_total']} 笔支付记录，实付合计 {su['total']:.2f} 元",
+    lines = [f"本批消费时间：{start:%Y-%m-%d} 至 {end:%Y-%m-%d}（含首尾当天）",
+             f"已收到 {su['n_total']} 笔支付记录，实付合计 {su['total']:.2f} 元",
              f"其中有发票 {su['invoice_covered']:.2f} 元，"
              f"需替票 {su['substitute']:.2f} 元（{su['n_substitute']} 笔）"]
+    lines.extend(check_lines(rec["invoice_check"]))
     for a in rec["allocations"]:
         ok = "已分摊" if a["ok"] else f"分摊差 {a['diff']:+.2f}"
         lines.append(f"· 汇总发票 {a['invoice_total']:.2f} → "

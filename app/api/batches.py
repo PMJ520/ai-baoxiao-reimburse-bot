@@ -43,11 +43,14 @@ class Period(BaseModel):
 def _view(rec):
     """把核对结果压成便于阅读与在 IM 里转述的结构。"""
     return {
+        "period": rec["period"],
         "summary": rec["summary"],
+        "invoice_check": rec["invoice_check"],
         "allocations": rec["allocations"],
         "candidates": rec["candidates"],
         "unmatched_trips": rec["unmatched_trips"],
         "unmatched_payments": rec["unmatched_payments"],
+        "unmatched_invoices": rec["unmatched_invoices"],
         "gaps": [{"type": g["type"], "message": g["message"]} for g in rec["gaps"]],
         "payments": [{"id": p["id"], "occurred_at": p["occurred_at"],
                       "amount": p["amount"], "merchant": p.get("merchant"),
@@ -76,9 +79,11 @@ def get_batch(batch_id: int, session=Db):
     if not b:
         raise HTTPException(404, "批次不存在")
     B.ensure_review(session, b)
+    from ..services.material_check import for_batch
     return {
         "id": b.id, "status": b.status, "title": b.title,
         "period": [b.period_start, b.period_end],
+        "invoice_check": for_batch(session, b),
         "requester": b.requester, "handler": b.handler, "company": b.company,
         "match_options": RV.match_options(b),
         "items": [{"seq": i.seq, "occurred_at": i.occurred_at,

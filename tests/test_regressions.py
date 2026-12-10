@@ -87,6 +87,134 @@ class RegressionTests(unittest.TestCase):
         self.s.commit()
         return batch
 
+    def test_chinese_and_abbreviated_date_ranges_keep_all_months(self):
+        for text in ['09月01日到11月30日', '9月1号至11月30号', '09月01到11月30',
+                     '09-01 至 11-30', '09/01～11/30', '2026年09月01日至11月30日',
+                     '2026-09-01 到 2026-11-30', '2026/09/01 - 11/30']:
+            with self.subTest(text=text):
+                p=S.parse_period(text,datetime(2026,12,10))
+                self.assertEqual(p,[datetime(2026,9,1),datetime(2026,11,30,23,59,59,999999)])
+        self.assertEqual(S.parse_period('2025年12月1日到2026年2月28日',self.now),
+                         [datetime(2025,12,1),datetime(2026,2,28,23,59,59,999999)])
+
+    def test_month_periods_remain_supported_with_explicit_year(self):
+        for text in ['9-11月', '9月到11月', '2026年9月至11月']:
+            with self.subTest(text=text):
+                self.assertEqual(S.parse_period(text,self.now),
+                    [datetime(2026,9,1),datetime(2026,11,30,23,59,59,999999)])
+        self.assertEqual(S.parse_period('整理2024年2月报销',self.now),
+            [datetime(2024,2,1),datetime(2024,2,29,23,59,59,999999)])
+        self.assertEqual(S.parse_period('7 月',self.now)[0],datetime(2026,7,1))
+
+    def test_invalid_period_does_not_throw_or_fall_back_to_first_month(self):
+        for text in ['9月31日到11月30日', '11月30日到9月1日', '11月到9月',
+                     '13月', '0月', '2026-02-29 至 2026-11-30', '9月1日到11月',
+                     '9月1到11', '9月到未知', '9月1日', '整理报销', None]:
+            with self.subTest(text=text):
+                self.assertIsNone(S.parse_period(text,self.now))
+
+    def test_reported_september_november_payments_are_not_limited_to_september(self):
+        amounts={9:[152.4,32.6,71.06,174.3,162.3,32.1,36.9,85.8],
+                 10:[36.5,79.2,56.7,33.9,88.9,135.5,24.1,23.9],
+                 11:[166,90.1,29.1,101.3,26.5,141.6,35.1,151.5,38.5,31.5,165.2]}
+        for month,values in amounts.items():
+            for day,value in enumerate(values,1):
+                self.document(value,datetime(2026,month,day,12))
+        self.document(151.6,datetime(2026,8,27,21,22))
+        self.document(999,datetime(2026,12,1))
+        for value in [991.1,493.86,221.7]:
+            self.document(value,datetime(2026,12,9),kind=M.KIND_INVOICE)
+        period=S.parse_command('整理09月01日到11月30日的报销',datetime(2026,12,10))['period']
+        full,rec=B.create_batch(self.s,*period)
+        september,old=B.create_batch(self.s,*S.parse_period('9月',self.now))
+        self.assertEqual(len(full.items),27)
+        self.assertEqual(rec['summary']['total'],2202.56)
+        self.assertEqual(old['summary']['total'],747.46)
+        self.assertEqual(len(september.items),8)
+        self.assertEqual(rec['invoice_check']['invoice_pool_total'],1706.66)
+        self.assertEqual(rec['invoice_check']['invoice_not_included'],1706.66)
+        self.assertEqual(full.period_end.month,11)
+
+    def test_chat_period_reply_creates_full_range_and_rejects_invalid_dates(self):
+        for month in [9,10,11]:self.document(100,datetime(2026,month,15))
+        conv=S.get_or_create(self.s,'feishu','void-chat','alice')
+        channel=Channel()
+        H._on_text(channel,self.s,conv,self.chat_message('整理报销'))
+        self.assertEqual(conv.context['awaiting'],'period')
+        H._on_text(channel,self.s,conv,self.chat_message('9月31日到11月30日'))
+        self.assertIsNone(conv.batch_id)
+        H._on_text(channel,self.s,conv,self.chat_message('2026年09月01日到11月30日'))
+        b=self.s.get(M.Batch,conv.batch_id)
+        self.assertEqual(len(b.items),3)
+        self.assertEqual(b.period_end.month,11)
+        self.assertIn('2026-09-01 至 2026-11-30',str(channel.messages))
+
+    def test_period_includes_last_day_subsecond_expenses(self):
+        last=self.document(30,datetime(2026,11,30,23,59,59,500000))
+        self.document(40,datetime(2026,12,1))
+        b,_=B.create_batch(self.s,*S.parse_period('9月1日到11月30日',self.now))
+        self.assertEqual([i.document_id for i in b.items],[last.id])
+
+    def test_material_overview_shows_unmatched_invoices_and_pending_trips(self):
+        from app.services import material_check as MC
+        self.document(10);self.trips(3)
+        self.document(30,kind=M.KIND_INVOICE,parsed={})
+        # 一张无法关联的跨期开票，不能从材料核对的金额展示中消失。
+        unmatched=self.document(1200,datetime(2026,12,9),kind=M.KIND_INVOICE)
+        b,rec=B.create_batch(self.s,self.now-timedelta(days=1),self.now+timedelta(days=4))
+        check=rec['invoice_check']
+        self.assertEqual(check['invoice_pool_total'],1230)
+        self.assertEqual(check['pending_trip_total'],20)
+        self.assertEqual(check['invoice_included'],10)
+        self.assertEqual(check['invoice_not_included'],1220)
+        self.assertIn(unmatched.id,[v['id'] for v in rec['unmatched_invoices']])
+        self.assertEqual(sum(float(i.amount) for i in b.items),30)
+        self.assertEqual(check,MC.for_batch(self.s,b))
+        pending=[i.seq for i in RV.pending(b)]
+        RV.decide(self.s,b,pending,'defer');self.s.commit()
+        check=MC.for_batch(self.s,b)
+        self.assertEqual(check['pending_trip_total'],0)
+        self.assertEqual(check['invoice_not_included'],1220)
+        for terminal in [M.B_DONE,M.B_VOID]:
+            b.status=terminal
+            self.assertIsNone(MC.for_batch(self.s,b))
+
+    def test_material_overview_partial_invoice_balance_and_unknown_amount(self):
+        from app.services import material_check as MC
+        self.document(400);invoice=self.document(1000,kind=M.KIND_INVOICE)
+        self.s.add(M.InvoiceBalance(document_id=invoice.id,used=400));self.s.commit()
+        self.document(None,kind=M.KIND_INVOICE)
+        b=self.batch();check=MC.for_batch(self.s,b)
+        self.assertEqual(check['invoice_pool_total'],1000)
+        self.assertEqual(check['invoice_available_total'],600)
+        self.assertEqual(check['unknown_invoice_count'],1)
+        self.assertIn('金额未识别',str(MC.lines(check)))
+
+    def test_material_overview_api_and_admin_show_period_and_invoice_pool(self):
+        self.document(100,datetime(2026,10,15));invoice=self.document(1200,kind=M.KIND_INVOICE)
+        client=TestClient(app);headers={'Authorization':'Bearer regression-api-token'}
+        response=client.post('/batches',headers=headers,json={'start':'2026-09-01','end':'2026-11-30T23:59:59'})
+        self.assertEqual(response.status_code,200,response.text)
+        data=response.json();bid=data['batch_id']
+        self.assertTrue(data['period'][1].startswith('2026-11-30'))
+        self.assertEqual(data['invoice_check']['invoice_not_included'],1200)
+        self.assertEqual(data['unmatched_invoices'][0]['id'],invoice.id)
+        self.assertEqual(client.get(f'/batches/{bid}',headers=headers).json()['invoice_check']['invoice_pool_total'],1200)
+        client.cookies.set(auth.COOKIE,auth.make_token('admin'))
+        page=client.get(f'/admin/batches/{bid}')
+        self.assertEqual(page.status_code,200)
+        for text in ['本批消费时间：2026-09-01 至 2026-11-30','发票金额去向','1200.00',invoice.filename]:
+            self.assertIn(text,page.text)
+
+    def test_invoice_only_chat_acknowledges_receipts_without_inventing_expenses(self):
+        self.document(1200,kind=M.KIND_INVOICE)
+        conv=S.get_or_create(self.s,'feishu','void-chat','alice');channel=Channel()
+        H._on_text(channel,self.s,conv,self.chat_message('整理2026年9月1日到11月30日'))
+        self.assertIn('1200.00',str(channel.messages))
+        self.assertIn('没有可整理的支付或行程记录',str(channel.messages))
+        self.assertIsNone(conv.batch_id)
+        self.assertEqual(list(self.s.scalars(select(M.ExpenseItem))),[])
+
     def test_duplicate_drafts_cannot_both_finalize(self):
         self.document(60)
         first, second = self.ready(self.batch()), self.ready(self.batch())

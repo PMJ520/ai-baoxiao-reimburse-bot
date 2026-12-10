@@ -6,7 +6,7 @@ IM 对话是异步且可能长时间中断的——用户今天发一句"整理7
 """
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy import select
 
@@ -78,10 +78,20 @@ CMD_EXPORT = "export"        # 生成台账
 # 否则用户一句"只整理3、6两笔"里的"整理"二字就会把整个批次冲掉
 INTERRUPTS = {CMD_CANCEL, CMD_HELP, CMD_STATUS, CMD_CONFIRM, CMD_EXPORT}
 
-_MONTH = re.compile(r"(\d{1,2})\s*[-~到至]\s*(\d{1,2})\s*月")
-_SINGLE_MONTH = re.compile(r"(\d{1,2})\s*月")
-_RANGE = re.compile(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})\s*[-~到至]\s*"
-                    r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})")
+_PERIOD_SEP = r"\s*(?:到|至|~|～|—|–|-)\s*"
+
+
+def _date_part(suffix):
+    return (rf"(?<!\d)(?:(?P<y{suffix}>\d{{4}})\s*(?:年|[-/.])\s*)?"
+            rf"(?P<m{suffix}>\d{{1,2}})\s*(?:月|[-/.])\s*"
+            rf"(?P<d{suffix}>\d{{1,2}})(?!\d)\s*(?:日|号)?")
+
+
+_RANGE = re.compile(_date_part('1') + _PERIOD_SEP + _date_part('2'))
+_MONTH = re.compile(
+    r"(?<!\d)(?:(?P<y1>\d{4})\s*年\s*)?(?P<m1>\d{1,2})\s*月?" + _PERIOD_SEP +
+    r"(?:(?P<y2>\d{4})\s*年\s*)?(?P<m2>\d{1,2})\s*月(?!\s*\d)")
+_SINGLE_MONTH = re.compile(r"(?<!\d)(?:(?P<year>\d{4})\s*年\s*)?(?P<month>\d{1,2})\s*月")
 
 
 def parse_command(text, now=None, in_flow=False):
@@ -127,29 +137,42 @@ def command_for(text, state, now=None):
 
 
 def parse_period(text, now=None):
-    """解析时间范围。支持「7-8月」「7月」「2026-07-10 至 2026-08-31」。"""
+    """先解析完整起止日期；范围无效时不退回单月，避免静默缩短消费周期。"""
     now = now or datetime.now()
-    m = _RANGE.search(text)
-    if m:
-        a = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-        b = datetime(int(m.group(4)), int(m.group(5)), int(m.group(6)), 23, 59, 59)
-        return [a, b]
-    m = _MONTH.search(text)
-    if m:
-        y = now.year
-        return [datetime(y, int(m.group(1)), 1), _month_end(y, int(m.group(2)))]
-    m = _SINGLE_MONTH.search(text)
-    if m:
-        mo = int(m.group(1))
-        return [datetime(now.year, mo, 1), _month_end(now.year, mo)]
-    return None
+    text = text or ""
+    try:
+        m = _RANGE.search(text)
+        if m:
+            y1 = int(m['y1'] or m['y2'] or now.year)
+            y2 = int(m['y2'] or y1)
+            a = datetime(y1, int(m['m1']), int(m['d1']))
+            b = datetime(y2, int(m['m2']), int(m['d2']), 23, 59, 59, 999999)
+            return [a, b] if a <= b else None
+        m = _MONTH.search(text)
+        if m:
+            y1 = int(m['y1'] or m['y2'] or now.year)
+            y2 = int(m['y2'] or y1)
+            a = datetime(y1, int(m['m1']), 1)
+            b = _month_end(y2, int(m['m2']))
+            return [a, b] if a <= b else None
+        # 日期范围没读全就追问，不能只挑出第一个月份。
+        months = list(_SINGLE_MONTH.finditer(text))
+        if re.search(r"\d\s*(?:日|号)", text) or len(months) != 1:
+            return None
+        m = months[0]
+        if re.match(r"\s*\d", text[m.end():]) or re.search(_PERIOD_SEP, text[m.end():]):
+            return None
+        y, mo = int(m['year'] or now.year), int(m['month'])
+        return [datetime(y, mo, 1), _month_end(y, mo)]
+    except (ValueError, OverflowError):
+        return None
 
 
 def _month_end(year, month):
     if month == 12:
-        return datetime(year, 12, 31, 23, 59, 59)
-    nxt = datetime(year, month + 1, 1)
-    return datetime.fromtimestamp(nxt.timestamp() - 1)
+        return datetime(year, 12, 31, 23, 59, 59, 999999)
+    datetime(year, month, 1)  # 校验月份，不能把 0 月归一化成上一年末。
+    return datetime(year, month + 1, 1) - timedelta(microseconds=1)
 
 
 def dumps(obj):

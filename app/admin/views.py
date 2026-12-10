@@ -308,10 +308,12 @@ def batch_detail(request: Request, batch_id: int, saved: int = 0, msg: str = "")
         total = float(sum(i.amount or 0 for i in RV.selected(b)))
         inv_total = float(sum(i.invoice_amount or 0 for i in RV.selected(b)))
         match_options = RV.match_options(b)
+        from ..services.material_check import for_batch
+        invoice_check = for_batch(s, b)
     return _page("batch_detail.html", request, tab="batches", b=b, items=items,
                  total=total, inv_total=inv_total, categories=CATEGORIES,
                  saved=saved, msg=msg, review_labels=RV.LABELS,
-                 match_options=match_options,
+                 match_options=match_options, invoice_check=invoice_check,
                  decisions={"pending": "待决定", "include": "纳入", "exclude": "排除", "defer": "暂缓"})
 
 
