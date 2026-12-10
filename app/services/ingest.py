@@ -111,7 +111,24 @@ def ingest_bytes(session, data: bytes, filename: str, *, source="web",
     if parse:
         parse_document(doc)
     session.add(doc)
+    from sqlalchemy.exc import IntegrityError
+    from . import dedup
+    try:
+        session.flush()
+    except IntegrityError:
+        session.rollback()
+        existing = session.scalar(select(M.Document).where(M.Document.sha256 == digest))
+        if existing:
+            return existing, False
+        raise
+    canonical = dedup.index_document(session, doc)
+    link = session.get(M.PaymentDuplicate, doc.id)
+    if link and link.conflict:
+        doc.status = M.ST_NEEDS_REVIEW
+        doc.parse_error = f"订单号与文件 #{canonical.id} 相同，但金额或时间有缺失/冲突，请复核重复关系"
     session.commit()
+    if canonical.id != doc.id and not (link and link.conflict):
+        return canonical, False
     return doc, True
 
 

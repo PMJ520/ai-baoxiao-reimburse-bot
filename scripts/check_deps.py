@@ -12,7 +12,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # import 名与包名不一致的情况
 ALIAS = {"PIL": "pillow", "lark_oapi": "lark-oapi", "cv2": "opencv",
          "rapidocr_onnxruntime": "rapidocr", "dateutil": "python-dateutil",
-         "yaml": "pyyaml"}
+         "yaml": "pyyaml", "dingtalk_stream": "dingtalk-stream"}
 
 
 def third_party_imports():

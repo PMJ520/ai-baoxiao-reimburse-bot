@@ -137,9 +137,64 @@ class ExpenseItem(Base):
     batch: Mapped["Batch"] = relationship(back_populates="items")
     document: Mapped["Document | None"] = relationship(foreign_keys=[document_id])
     invoice: Mapped["Document | None"] = relationship(foreign_keys=[invoice_document_id])
+    evidence: Mapped["ItemEvidence | None"] = relationship(
+        cascade="all, delete-orphan", uselist=False, lazy="selectin")
 
     __table_args__ = (UniqueConstraint("batch_id", "document_id",
                                        name="uq_item_batch_doc"),)
+
+
+class ItemEvidence(Base):
+    """逐笔核对与用户决定。独立建表，升级旧库不需要修改原表。"""
+    __tablename__ = "item_evidence"
+    item_id: Mapped[int] = mapped_column(ForeignKey("expense_items.id"), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32))
+    decision: Mapped[str] = mapped_column(String(16), default="pending")
+    itinerary_document_id: Mapped[int | None] = mapped_column(ForeignKey("documents.id"))
+    trip_key: Mapped[str | None] = mapped_column(String(160))
+    facts: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class PaymentOrder(Base):
+    """支付平台和编号类型限定的订单身份。主键约束负责并发去重。"""
+    __tablename__ = "payment_orders"
+    key: Mapped[str] = mapped_column(String(255), primary_key=True)
+    document_id: Mapped[int] = mapped_column(ForeignKey("documents.id"))
+
+
+class PaymentDuplicate(Base):
+    __tablename__ = "payment_duplicates"
+    document_id: Mapped[int] = mapped_column(ForeignKey("documents.id"), primary_key=True)
+    canonical_id: Mapped[int] = mapped_column(ForeignKey("documents.id"), index=True)
+    conflict: Mapped[bool] = mapped_column(Boolean, default=False)
+    confirmed: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class ReimbursementClaim(Base):
+    """最终出表时原子占用支付与行程，防止多个草稿重复报销。"""
+    __tablename__ = "reimbursement_claims"
+    key: Mapped[str] = mapped_column(String(255), primary_key=True)
+    batch_id: Mapped[int] = mapped_column(ForeignKey("batches.id"), index=True)
+
+
+class ReviewExclusion(Base):
+    """用户明确排除的支付/行程。暂缓不写此表，下次仍可整理。"""
+    __tablename__ = "review_exclusions"
+    key: Mapped[str] = mapped_column(String(255), primary_key=True)
+    batch_id: Mapped[int] = mapped_column(ForeignKey("batches.id"))
+
+
+class InvoiceBalance(Base):
+    __tablename__ = "invoice_balances"
+    document_id: Mapped[int] = mapped_column(ForeignKey("documents.id"), primary_key=True)
+    used: Mapped[float] = mapped_column(Money, default=0)
+
+
+class BatchInvoiceUse(Base):
+    __tablename__ = "batch_invoice_uses"
+    batch_id: Mapped[int] = mapped_column(ForeignKey("batches.id"), primary_key=True)
+    document_id: Mapped[int] = mapped_column(ForeignKey("documents.id"), primary_key=True)
+    amount: Mapped[float] = mapped_column(Money)
 
 
 class Conversation(Base):

@@ -18,14 +18,23 @@ MAX_AGE = 7 * 24 * 3600
 
 
 def _secret():
-    # 用 API_TOKEN 做签名密钥；它本来就是随机生成且保密的
-    return (settings.api_token or settings.admin_password or "insecure").encode()
+    from ..db.base import SessionLocal
+    from ..services import settings_store as ST
+    with SessionLocal() as s:
+        password = ST.get(s, ST.K_ADMIN_PASSWORD) or settings.admin_password
+    if not password:
+        return None
+    # 当前密码哈希参与签名；任何一次改密码都会撤销此前的全部会话。
+    return hashlib.sha256(f"{settings.api_token}:{password}".encode()).digest()
 
 
 def make_token(user: str):
+    secret = _secret()
+    if not secret:
+        raise ValueError("未配置后台密码")
     exp = int(time.time()) + MAX_AGE
     payload = f"{user}:{exp}"
-    sig = hmac.new(_secret(), payload.encode(), hashlib.sha256).hexdigest()[:32]
+    sig = hmac.new(secret, payload.encode(), hashlib.sha256).hexdigest()[:32]
     return f"{payload}:{sig}"
 
 
@@ -33,8 +42,11 @@ def verify(token: str):
     if not token or token.count(":") != 2:
         return None
     user, exp, sig = token.split(":")
+    secret = _secret()
+    if not secret or user != settings.admin_user or not exp.isdigit():
+        return None
     payload = f"{user}:{exp}"
-    good = hmac.new(_secret(), payload.encode(), hashlib.sha256).hexdigest()[:32]
+    good = hmac.new(secret, payload.encode(), hashlib.sha256).hexdigest()[:32]
     if not hmac.compare_digest(sig, good):
         return None
     if int(exp) < time.time():

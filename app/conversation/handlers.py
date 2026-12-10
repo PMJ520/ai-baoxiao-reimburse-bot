@@ -13,6 +13,7 @@ from ..db.base import SessionLocal
 from ..db import models as M
 from ..services import batch as B
 from ..services import ingest
+from ..services import review as RV
 from . import state as S
 
 log = logging.getLogger(__name__)
@@ -74,6 +75,10 @@ def handle(channel, msg):
             log.info("消息 %s 已处理过，跳过", msg.message_id)
             return
         conv = S.get_or_create(session, channel.name, msg.chat_id, msg.user_id)
+        if conv.batch_id:
+            existing_batch = session.get(M.Batch, conv.batch_id)
+            if existing_batch:
+                B.ensure_review(session, existing_batch)
 
         # 飞书没有让机器人标记已读的接口，用表情回应代替回执。
         # 文件要下载加识别、耗时数秒，先打"处理中"再换结果；
@@ -151,6 +156,12 @@ def _on_files(channel, session, conv, msg):
     if lines:
         head = f"收到 {added} 个文件：" if added else "收到，但没能处理："
         channel.send_text(msg.chat_id, head + "\n" + "\n".join(lines))
+    if added and conv.batch_id:
+        batch = session.get(M.Batch, conv.batch_id)
+        if batch and batch.status != M.B_DONE:
+            B.refresh_review(session, batch)
+            S.transition(session, conv, S.CONFIRMING, awaiting="review")
+            channel.send_text(msg.chat_id, "当前批次已按新材料更新，之前的明细与决定已保留。回复「核对」查看候选，或回「确认」继续。")
     return added
 
 
@@ -160,7 +171,7 @@ def _describe(doc, created):
         # 用户主动重发时，说清它对应哪一笔，比只说"发过了"有用
         when = doc.occurred_at.strftime("%m-%d %H:%M") if doc.occurred_at else "时间未知"
         amt = f"{float(doc.amount):.2f} 元" if doc.amount is not None else ""
-        return f"· 这张之前收过了（{when} {amt}），不会重复计入"
+        return f"· 这笔交易之前收过了（{when} {amt}），不会重复计入"
     kind = {"payment": "支付截图", "invoice": "发票",
             "itinerary": "行程单"}.get(doc.kind, "文件")
     if doc.status == M.ST_NEEDS_REVIEW:
@@ -230,6 +241,8 @@ def _on_text(channel, session, conv, msg):
     # 群里发不了文件的平台，顺带把人引到单聊。只补提示、不拦截——
     # 群里该能用的指令仍旧照常执行
     _nudge_to_p2p(channel, session, conv, msg)
+    if _review_command(channel, session, conv, msg):
+        return
     cmd = S.command_for(msg.text, conv.state)
     if conv.state in S.ORGANIZING:
         S.push_history(session, conv, "user", msg.text)
@@ -298,6 +311,59 @@ def _on_text(channel, session, conv, msg):
         return _export(channel, session, conv, msg)
 
 
+def _review_notice(channel, session, conv, msg, batch):
+    S.transition(session, conv, S.CONFIRMING, awaiting="review")
+    lines = []
+    for it in RV.pending(batch):
+        ev = it.evidence
+        extra = f"，疑似重复原件 {ev.facts['possible_duplicates']}" if ev.facts.get("possible_duplicates") else ""
+        lines.append(f"{it.seq}. {RV.LABELS[ev.kind]} | {it.occurred_at or '时间未知'} | "
+                     f"{it.amount if it.amount is not None else '金额未知'} 元 | "
+                     f"{ev.facts.get('route') or ev.facts.get('filename') or ''}{extra}")
+    for i in range(0, len(lines), 20):
+        channel.send_post(msg.chat_id, "材料待核对", lines[i:i+20])
+    channel.send_text(msg.chat_id,
+        "请选择纳入、排除或暂缓，例如「核对 1,2 纳入」「核对 3 暂缓」或「核对 全部 纳入」。"
+        "只有行程的金额来自行程单，纳入即表示你确认以该金额报销，支付截图仍记为缺失。"
+        "有歧义时可用「配对 支付序号 行程序号」关联双方；后台批次详情也可操作。")
+
+
+def _review_command(channel, session, conv, msg):
+    text = (msg.text or "").strip()
+    decision = re.fullmatch(r"核对\s*(全部|[\d,，、\s]+)\s*(纳入|排除|暂缓)", text)
+    pairing = re.fullmatch(r"配对\s+(\d+)\s*[,，、 ]\s*(\d+)", text)
+    if not decision and not pairing and text != "核对":
+        return False
+    batch = session.get(M.Batch, conv.batch_id) if conv.batch_id else None
+    if not batch:
+        channel.send_text(msg.chat_id, "当前没有待核对批次，请先整理指定周期。")
+        return True
+    if text == "核对":
+        if RV.pending(batch):
+            _review_notice(channel, session, conv, msg, batch)
+        else:
+            _propose(channel, session, conv, msg, batch)
+        return True
+    try:
+        if pairing:
+            RV.pair(session, batch, int(pairing[1]), int(pairing[2]))
+        else:
+            seqs = ([it.seq for it in RV.pending(batch)] if decision[1] == "全部" else
+                    [int(x) for x in re.findall(r"\d+", decision[1])])
+            RV.decide(session, batch, seqs,
+                      {"纳入": "include", "排除": "exclude", "暂缓": "defer"}[decision[2]])
+        session.commit()
+    except ValueError as exc:
+        channel.send_text(msg.chat_id, str(exc))
+        return True
+    channel.send_text(msg.chat_id, "核对决定已保存。")
+    if RV.pending(batch):
+        _review_notice(channel, session, conv, msg, batch)
+    else:
+        _propose(channel, session, conv, msg, batch)
+    return True
+
+
 def _organize(channel, session, conv, msg, period):
     # 新的一段任务，上一段的对话作废
     S.clear_history(session, conv)
@@ -309,16 +375,16 @@ def _organize(channel, session, conv, msg, period):
 
     start, end = period
     b, rec = B.create_batch(session, start, end, owner=msg.user_id,
-                            title=f"{start:%Y-%m-%d} ~ {end:%Y-%m-%d}")
+                            title=f"{start:%Y-%m-%d} ~ {end:%Y-%m-%d}", platform=channel.name)
     conv.batch_id = b.id
     su = rec["summary"]
-    if not rec["payments"]:
+    if not rec["candidates"]:
         S.reset(session, conv)
         return channel.send_text(
             msg.chat_id, f"{start:%m月%d日} 到 {end:%m月%d日} 这段时间我这儿没有支付记录，"
                          f"确认一下时间范围？")
 
-    lines = [f"共 {su['n_total']} 笔，实付合计 {su['total']:.2f} 元",
+    lines = [f"已收到 {su['n_total']} 笔支付记录，实付合计 {su['total']:.2f} 元",
              f"其中有发票 {su['invoice_covered']:.2f} 元，"
              f"需替票 {su['substitute']:.2f} 元（{su['n_substitute']} 笔）"]
     for a in rec["allocations"]:
@@ -337,7 +403,10 @@ def _organize(channel, session, conv, msg, period):
     S.transition(session, conv, S.CONFIRMING, batch_id=b.id,
                  period=[str(start), str(end)])
     channel.send_post(msg.chat_id, f"核对结果 · {b.title}", lines)
-    _propose(channel, session, conv, msg, b)
+    if RV.pending(b):
+        _review_notice(channel, session, conv, msg, b)
+    else:
+        _propose(channel, session, conv, msg, b)
     return b.id
 
 
@@ -345,15 +414,18 @@ def _status(channel, session, conv, msg):
     if conv.state == S.IDLE or not conv.batch_id:
         return channel.send_text(msg.chat_id, "当前没有进行中的整理。")
     b = session.get(M.Batch, conv.batch_id)
-    filled = sum(1 for it in b.items if it.detail and it.category)
     return channel.send_text(
         msg.chat_id,
-        f"批次 {b.title}：{len(b.items)} 笔，已填明细 {filled} 笔，状态 {b.status}。")
+        f"批次 {b.title}：候选 {len(b.items)} 笔，纳入 {len(RV.selected(b))} 笔，"
+        f"待决定 {len(RV.pending(b))} 笔，状态 {b.status}。")
 
 
 def _continue_flow(channel, session, conv, msg):
     """流程中的非指令文本：按当前在等什么来解释。"""
     awaiting = (conv.context or {}).get("awaiting")
+
+    if awaiting == "review":
+        return channel.send_text(msg.chat_id, "请用「核对 1,2 纳入」「核对 3 排除」「核对 4 暂缓」，或「核对 全部 纳入」。有歧义时可用「配对 支付序号 行程序号」。也可在后台批次详情逐笔选择。")
 
     if awaiting == "period":
         p = S.parse_period(msg.text)
@@ -445,7 +517,7 @@ def _amend(channel, session, conv, msg):
     items = [{"seq": it.seq, "金额": float(it.amount) if it.amount is not None else None,
               "当前明细": it.detail, "当前类别": it.category,
               "商户": it.document.merchant if it.document else None}
-             for it in b.items]
+             for it in b.items if RV.included(it)]
     # 整理期内上下文不设限：这一段从"开始整理"到"确认数据表"是一个完整的
     # 语义单元，前面任何一句都可能是后文的前提（"那就只要3、6两笔"里的"那"
     # 指向哪一轮，只有看过全程才知道）
@@ -497,22 +569,18 @@ def _amend(channel, session, conv, msg):
         it = by_seq.get(seq)
         if it:
             moved.append(seq)
-            session.delete(it)      # 文件此时尚未标记已用，原件仍在待整理池
+            RV.decide(session, b, [seq], "defer")
     session.commit()
 
-    if moved:
-        # 序号要重排，否则台账行号会跳号
-        for i, it in enumerate(sorted(b.items, key=lambda x: x.seq), 1):
-            it.seq = i
-        session.commit()
+    # 核对候选序号保持稳定；导出行号独立连续编号，避免后续回复指错条目。
 
     reply = data.get("reply") or (f"已更新 {n} 笔。" if n else "好的。")
     if moved:
         reply += (f"\n已移出第 {'、'.join(map(str, moved))} 笔，共 {len(moved)} 笔；"
                   f"它们的原件仍在待整理池里，下次整理还会出现。"
-                  f"本批现有 {len(b.items)} 笔，序号已重排。")
-    left = [it.seq for it in b.items if not (it.detail and it.category)]
-    if not b.items:
+                  f"本批现有 {len(RV.selected(b))} 笔纳入报销；候选序号保持不变。")
+    left = [it.seq for it in RV.selected(b) if not (it.detail and it.category)]
+    if not RV.selected(b):
         reply += "\n本批已经没有条目了，说「取消」可以重来。"
     elif left:
         reply += f"\n还有 {len(left)} 笔待填（第 {'、'.join(map(str, left[:8]))} 笔）。"
@@ -522,7 +590,7 @@ def _amend(channel, session, conv, msg):
     S.push_history(session, conv, "bot", reply)
     # 数据表已经发出去了又改了内容，必须重出——否则用户手上那份和
     # 系统里的对不上，而这种不一致在台账里看不出来
-    if conv.state == S.SHEET_REVIEW and (n or moved) and b.items:
+    if conv.state == S.SHEET_REVIEW and (n or moved) and RV.selected(b):
         channel.send_text(msg.chat_id, "内容有变，重新生成数据表…")
         return _export(channel, session, conv, msg)
     return reply
@@ -537,7 +605,12 @@ def _propose(channel, session, conv, msg, batch):
     """
     from ..services.enrich import pending_fields, propose
 
-    todo = [it for it in batch.items if not (it.detail and it.category)]
+    if RV.pending(batch):
+        return _review_notice(channel, session, conv, msg, batch)
+
+    todo = [it for it in RV.selected(batch) if not (it.detail and it.category)]
+    if not RV.selected(batch):
+        return channel.send_text(msg.chat_id, "当前没有纳入报销的条目，可重新核对或取消本批。")
     if not todo:
         return _ask_people(channel, session, conv, msg, batch)
 
@@ -603,7 +676,9 @@ def _confirm(channel, session, conv, msg):
     b = session.get(M.Batch, conv.batch_id) if conv.batch_id else None
     if not b:
         return channel.send_text(msg.chat_id, "当前没有待确认的批次。")
-    miss = [it.seq for it in b.items if not (it.detail and it.category)]
+    if RV.pending(b):
+        return _review_notice(channel, session, conv, msg, b)
+    miss = [it.seq for it in RV.selected(b) if not (it.detail and it.category)]
     if miss:
         return channel.send_text(
             msg.chat_id,
@@ -726,11 +801,16 @@ def _make_ledger(channel, session, conv, msg):
         return channel.send_text(msg.chat_id, "当前没有待出台账的批次。")
 
     # 抬头是台账的列，到这一步才需要
+    RV.refresh_sources(session, b)
     miss = EX2.missing_fields(b)
     if miss:
         if "需求人" in miss or "经办人" in miss:
             return _ask_people(channel, session, conv, msg, b)
         return channel.send_text(msg.chat_id, "还差：" + "；".join(miss))
+
+    if not b.datasheet_path:
+        channel.send_text(msg.chat_id, "材料或内容已有变化，请先核对最新明细表。")
+        return _export(channel, session, conv, msg)
 
     channel.send_text(msg.chat_id, "正在生成台账…")
     try:
@@ -740,10 +820,7 @@ def _make_ledger(channel, session, conv, msg):
         return channel.send_text(msg.chat_id, f"生成台账时出错：{e}")
 
     from ..services import profile as PF
-    from ..services.batch import mark_used
-    # 标记已用要等到台账真的产出之后：先前在确认抬头时就标记，用户看完
-    # 数据表说"这批不对"的话，那些材料已经被当成消耗掉了
-    mark_used(session, b)
+    # 出表服务已在同一事务中完成凭证占用和使用标记。
     PF.save(session, channel.name, b.owner or msg.user_id,
             requester=b.requester, handler=b.handler, company=b.company)
 

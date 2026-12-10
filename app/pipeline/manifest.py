@@ -69,7 +69,8 @@ def _by_cat(rows):
     return g
 
 
-def build_text(rows, s, cfg, ledger_name, excluded=(), todo_fields=(), n_docs=0):
+def build_text(rows, s, cfg, ledger_name, excluded=(), todo_fields=(), n_docs=0,
+               n_shots=None, materials_dir=None):
     dates = sorted(r["date"] for r in rows)
 
     L = [LINE, "                    费用报销 · 交付清单", LINE, "",
@@ -109,8 +110,11 @@ def build_text(rows, s, cfg, ledger_name, excluded=(), todo_fields=(), n_docs=0)
     if s["invoices"]:
         L.append("  [ ] 发票 PDF 入表")
         L.append(f"        把下面 {len(s['invoices'])} 个文件拖入台账的「发票」工作表")
-        for f, _a in s["invoices"]:
-            L.append(f"          data/{DOCS_DIR}/{f}")
+        if materials_dir:
+            L.append(f"        原件见 {materials_dir}/，对应台账行号见下方材料清单")
+        else:
+            for f, _a in s["invoices"]:
+                L.append(f"          data/{DOCS_DIR}/{f}")
         L.append("")
     if s["missing_inv"] > 0.01:
         L.append(f"  [ ] 补开发票 {money(s['missing_inv'])} 元")
@@ -121,10 +125,14 @@ def build_text(rows, s, cfg, ledger_name, excluded=(), todo_fields=(), n_docs=0)
         for e in excluded:
             L.append(f"        {e.get('shot','')}  {e.get('reason','')}")
 
+    invoice_dir = f"{materials_dir}/" if materials_dir else f"data/{DOCS_DIR}/"
+    shot_dir = f"{materials_dir}/" if materials_dir else "data/支付截图/"
+    ledger_file = ledger_name if materials_dir else f"data/{ledger_name}"
+    shots = s['n_total'] if n_shots is None else n_shots
     L += ["", "", "四、交付文件", SUB,
-          f"  台账        data/{ledger_name}",
-          f"  发票        data/{DOCS_DIR}/    {n_docs} 个 PDF",
-          f"  支付截图    data/支付截图/      {s['n_total']} 张", "", LINE, ""]
+          f"  台账        {ledger_file}",
+          f"  发票        {invoice_dir}    {n_docs} 个 PDF",
+          f"  支付截图    {shot_dir}      {shots} 张", "", LINE, ""]
     return "\n".join(L)
 
 

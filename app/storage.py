@@ -7,6 +7,7 @@
 """
 import hashlib
 import shutil
+import tempfile
 from pathlib import Path
 
 from .config import settings
@@ -42,9 +43,13 @@ def put_bytes(data: bytes, filename: str):
     if dst.exists():
         return digest, rel, False
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_suffix(dst.suffix + ".part")
-    tmp.write_bytes(data)
-    tmp.replace(dst)                 # 原子落盘，避免半截文件被读到
+    with tempfile.NamedTemporaryFile(dir=dst.parent, suffix=".part", delete=False) as fh:
+        tmp = Path(fh.name)
+        fh.write(data)
+    try:
+        tmp.replace(dst)             # 每个上传独立临时文件，并发重发不会互删
+    finally:
+        tmp.unlink(missing_ok=True)
     return digest, rel, True
 
 
@@ -56,9 +61,13 @@ def put_file(src):
     if dst.exists():
         return digest, rel, False
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_suffix(dst.suffix + ".part")
-    shutil.copy2(src, tmp)
-    tmp.replace(dst)
+    with tempfile.NamedTemporaryFile(dir=dst.parent, suffix=".part", delete=False) as fh:
+        tmp = Path(fh.name)
+    try:
+        shutil.copy2(src, tmp)
+        tmp.replace(dst)
+    finally:
+        tmp.unlink(missing_ok=True)
     return digest, rel, True
 
 

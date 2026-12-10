@@ -3,10 +3,12 @@
 from datetime import datetime
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator, Field
+from typing import Literal
 
 from ..db import models as M
 from ..services import batch as B
+from ..services import review as RV
 from .deps import Auth, Db
 
 router = APIRouter(prefix="/batches", tags=["batches"])
@@ -18,12 +20,27 @@ class Period(BaseModel):
     owner: str | None = None
     title: str | None = None
 
+    @model_validator(mode="after")
+    def valid_period(self):
+        from zoneinfo import ZoneInfo
+        from ..config import settings
+        for name in ("start", "end"):
+            value = getattr(self, name)
+            if value.tzinfo:
+                setattr(self, name, value.astimezone(ZoneInfo(settings.timezone)).replace(tzinfo=None))
+        if self.start > self.end:
+            raise ValueError("起始时间不能晚于结束时间")
+        return self
+
 
 def _view(rec):
     """把核对结果压成便于阅读与在 IM 里转述的结构。"""
     return {
         "summary": rec["summary"],
         "allocations": rec["allocations"],
+        "candidates": rec["candidates"],
+        "unmatched_trips": rec["unmatched_trips"],
+        "unmatched_payments": rec["unmatched_payments"],
         "gaps": [{"type": g["type"], "message": g["message"]} for g in rec["gaps"]],
         "payments": [{"id": p["id"], "occurred_at": p["occurred_at"],
                       "amount": p["amount"], "merchant": p.get("merchant"),
@@ -51,6 +68,7 @@ def get_batch(batch_id: int, session=Db):
     b = session.get(M.Batch, batch_id)
     if not b:
         raise HTTPException(404, "批次不存在")
+    B.ensure_review(session, b)
     return {
         "id": b.id, "status": b.status, "title": b.title,
         "period": [b.period_start, b.period_end],
@@ -60,7 +78,9 @@ def get_batch(batch_id: int, session=Db):
                    "invoice_amount": float(i.invoice_amount)
                    if i.invoice_amount is not None else None,
                    "detail": i.detail, "category": i.category,
-                   "voucher_type": i.voucher_type} for i in b.items],
+                   "voucher_type": i.voucher_type,
+                   "review": {"kind": i.evidence.kind, "decision": i.evidence.decision,
+                              "facts": i.evidence.facts} if i.evidence else None} for i in b.items],
     }
 
 
@@ -70,6 +90,9 @@ class ItemPatch(BaseModel):
     detail: str | None = None
     category: str | None = None
     note: str | None = None
+    decision: Literal["include", "exclude", "defer"] | None = None
+    amount: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    occurred_at: datetime | None = None
 
 
 class People(BaseModel):
@@ -88,7 +111,9 @@ def propose(batch_id: int, hint: str = "", session=Db):
     b = session.get(M.Batch, batch_id)
     if not b:
         raise HTTPException(404, "批次不存在")
-    todo = [it for it in b.items if not it.detail]
+    if RV.pending(b):
+        raise HTTPException(409, "请先完成材料核对，再提议费用明细")
+    todo = [it for it in RV.selected(b) if not (it.detail and it.category)]
     payload = [{"id": it.seq,
                 "occurred_at": it.occurred_at,
                 "amount": float(it.amount) if it.amount is not None else None,
@@ -111,19 +136,32 @@ def patch_items(batch_id: int, body: list[ItemPatch], session=Db):
     b = session.get(M.Batch, batch_id)
     if not b:
         raise HTTPException(404, "批次不存在")
+    if b.status == M.B_DONE:
+        raise HTTPException(409, "已完成批次不能修改")
     by_seq = {it.seq: it for it in b.items}
     changed = 0
     for row in body:
         it = by_seq.get(row.seq)
         if not it:
             continue
-        for k, v in row.model_dump(exclude_unset=True, exclude={"seq"}).items():
+        try:
+            if {"amount", "occurred_at"} & row.model_fields_set:
+                RV.correct_trip(session, b, row.seq,
+                    row.amount if "amount" in row.model_fields_set else it.amount,
+                    row.occurred_at if "occurred_at" in row.model_fields_set else it.occurred_at)
+            if row.decision:
+                RV.decide(session, b, [row.seq], row.decision)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc))
+        for k, v in row.model_dump(exclude_unset=True, exclude={"seq", "decision", "amount", "occurred_at"}).items():
             setattr(it, k, v)
         changed += 1
-    filled = sum(1 for it in b.items if it.detail and it.category)
-    b.status = M.B_READY if filled == len(b.items) else M.B_CONFIRMING
+    items = RV.selected(b)
+    filled = sum(1 for it in items if it.detail and it.category)
+    b.status = M.B_READY if items and filled == len(items) and not RV.pending(b) else M.B_CONFIRMING
+    b.datasheet_path = None
     session.commit()
-    return {"updated": changed, "filled": filled, "total": len(b.items),
+    return {"updated": changed, "filled": filled, "total": len(items),
             "status": b.status}
 
 
@@ -133,7 +171,39 @@ def patch_people(batch_id: int, body: People, session=Db):
     b = session.get(M.Batch, batch_id)
     if not b:
         raise HTTPException(404, "批次不存在")
+    if b.status == M.B_DONE:
+        raise HTTPException(409, "已完成批次不能修改")
     for k, v in body.model_dump(exclude_unset=True).items():
         setattr(b, k, v)
     session.commit()
     return {"requester": b.requester, "handler": b.handler, "company": b.company}
+
+
+class PairBody(BaseModel):
+    payment_seq: int
+    trip_seq: int
+
+
+@router.post("/{batch_id}/pair", dependencies=[Auth])
+def pair_items(batch_id: int, body: PairBody, session=Db):
+    b = session.get(M.Batch, batch_id)
+    if not b:
+        raise HTTPException(404, "批次不存在")
+    try:
+        RV.pair(session, b, body.payment_seq, body.trip_seq)
+        session.commit()
+    except ValueError as exc:
+        raise HTTPException(409, str(exc))
+    return {"ok": True}
+
+
+@router.post("/{batch_id}/refresh", dependencies=[Auth])
+def refresh_materials(batch_id: int, session=Db):
+    b = session.get(M.Batch, batch_id)
+    if not b:
+        raise HTTPException(404, "批次不存在")
+    try:
+        B.refresh_review(session, b)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc))
+    return {"ok": True, "pending": len(RV.pending(b))}

@@ -30,6 +30,8 @@ jobs:
           pip install --only-binary=:all: --no-deps opencv-python-headless
       - name: 依赖完整性自检
         run: python scripts/check_deps.py
+      - name: 报销流程回归测试
+        run: python -m unittest discover -s tests -v
 
       - name: 冒烟测试
         run: |

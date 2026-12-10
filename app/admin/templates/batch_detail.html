@@ -2,8 +2,35 @@
 <h1>{{ b.title or ('批次 #' ~ b.id) }}</h1>
 <div class="sub"><a href="/admin/batches">← 返回列表</a></div>
 {% if saved %}<div class="err" style="background:var(--ok-soft);color:var(--ok)">已保存</div>{% endif %}
+{% if msg %}<div class="err">{{ msg }}</div>{% endif %}
+<div class="panel"><div class="hd">材料交叉核对</div>
+<p style="padding:12px">请逐笔决定纳入、排除或暂缓。仅有行程时，纳入表示确认以行程单金额报销，支付截图仍记为缺失。候选序号保持不变，导出行号按纳入条目连续编号。</p>
+{% if b.status != 'done' %}<form method="post" action="/admin/batches/{{ b.id }}/refresh" style="padding:12px"><button>补传后重新核对</button></form>{% endif %}
+<table><thead><tr><th>候选</th><th>材料情况</th><th>时间</th><th>金额</th><th>来源或行程</th><th>决定</th></tr></thead><tbody>
+{% for it in items %}{% set ev = it.evidence %}<tr>
+<td>{{ it.seq }}</td><td>{{ review_labels.get(ev.kind, ev.kind) if ev else '原有条目' }}
+{% if it.document_id %}<a href="/admin/documents/{{ it.document_id }}">查看支付原件</a>{% endif %}
+{% if ev and ev.itinerary_document_id %}<a href="/admin/documents/{{ ev.itinerary_document_id }}">查看行程单</a>{% endif %}</td>
+<td>{{ it.occurred_at or '待补' }}</td><td>{{ it.amount if it.amount is not none else '待补' }}
+{% if ev and not it.document_id and b.status != 'done' %}
+<details><summary>订正行程信息</summary><form method="post" action="/admin/batches/{{ b.id }}/facts">
+<input type="hidden" name="seq" value="{{ it.seq }}">
+<input name="amount" placeholder="金额" value="{{ it.amount if it.amount is not none else '' }}">
+<input name="occurred_at" placeholder="2026-07-01 09:00" value="{{ it.occurred_at.strftime('%Y-%m-%d %H:%M') if it.occurred_at else '' }}"><button>保存订正</button>
+</form></details>{% endif %}</td>
+<td>{{ (ev.facts.get('route') or ev.facts.get('filename') or '') if ev else '' }}
+{% if ev and ev.facts.get('possible_duplicates') %}疑似重复原件：{{ ev.facts['possible_duplicates'] }}{% endif %}</td>
+<td>{{ decisions.get(ev.decision, ev.decision) if ev else '纳入' }}
+{% if b.status != 'done' %}<form method="post" action="/admin/batches/{{ b.id }}/review">
+<input type="hidden" name="seq" value="{{ it.seq }}">
+<button name="decision" value="include">纳入</button><button name="decision" value="exclude">排除</button><button name="decision" value="defer">暂缓</button>
+</form>{% endif %}</td></tr>{% endfor %}</tbody></table>
+{% if b.status != 'done' %}<form method="post" action="/admin/batches/{{ b.id }}/pair" style="padding:12px">
+将支付候选 <input name="payment_seq" type="number" min="1" required style="width:80px"> 与行程候选
+<input name="trip_seq" type="number" min="1" required style="width:80px"> 确认为同一笔 <button>配对</button>
+</form>{% endif %}</div>
 <div class="stats">
-  <div class="stat"><div class="n">{{ items|length }}</div><div class="k">条目</div></div>
+  <div class="stat"><div class="n">{{ items|length }}</div><div class="k">候选条目</div></div>
   <div class="stat"><div class="n money">{{ '%.2f'|format(total) }}</div><div class="k">实付合计</div></div>
   <div class="stat"><div class="n money">{{ '%.2f'|format(inv_total) }}</div><div class="k">有发票部分</div></div>
   <div class="stat"><div class="n money">{{ '%.2f'|format(total - inv_total) }}</div><div class="k">需替票</div></div>

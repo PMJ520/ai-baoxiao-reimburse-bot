@@ -3,7 +3,7 @@
 from datetime import datetime
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from ..db import models as M
@@ -30,10 +30,13 @@ class DocOut(BaseModel):
 class DocPatch(BaseModel):
     """人工订正解析结果。识别不准时由人补，不让错误数据流进台账。"""
     occurred_at: datetime | None = None
-    amount: float | None = None
+    amount: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     merchant: str | None = None
     kind: str | None = None
     status: str | None = None
+    order_no: str | None = None
+    order_type: str | None = None
+    payment_platform: str | None = None
 
 
 @router.post("", response_model=DocOut, dependencies=[Auth])
@@ -70,11 +73,39 @@ def patch_doc(doc_id: int, body: DocPatch, session=Db):
     doc = session.get(M.Document, doc_id)
     if not doc:
         raise HTTPException(404, "文件不存在")
-    for k, v in body.model_dump(exclude_unset=True).items():
+    if doc.status == M.ST_USED:
+        raise HTTPException(409, "凭证已报销，不能修改原始账目信息")
+    from ..services import dedup
+    identity = {"order_no", "order_type", "payment_platform"}
+    values = body.model_dump(exclude_unset=True)
+    when = values.get("occurred_at")
+    if when is not None and when.tzinfo:
+        from zoneinfo import ZoneInfo
+        from ..config import settings
+        values["occurred_at"] = when.astimezone(ZoneInfo(settings.timezone)).replace(tzinfo=None)
+    doc.parsed = {**(doc.parsed or {}), **{k: v for k, v in values.items() if k in identity}}
+    for k, v in values.items():
+        if k in identity:
+            continue
         setattr(doc, k, v)
     if doc.amount is not None and doc.occurred_at is not None \
             and doc.status == M.ST_NEEDS_REVIEW:
         doc.status = M.ST_PARSED           # 补齐后自动解除待复核
         doc.parse_error = None
+    dedup.sync(session)
     session.commit()
     return DocOut.model_validate(doc, from_attributes=True)
+
+
+class DuplicateDecision(BaseModel):
+    action: str
+
+
+@router.post("/{doc_id}/duplicate", dependencies=[Auth])
+def resolve_duplicate(doc_id: int, body: DuplicateDecision, session=Db):
+    from ..services import dedup
+    try:
+        dedup.resolve(session, doc_id, body.action)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc))
+    return {"ok": True}

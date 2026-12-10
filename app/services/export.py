@@ -7,6 +7,9 @@
 import logging
 import os
 import shutil
+import threading
+
+from sqlalchemy.exc import IntegrityError
 from datetime import date, datetime
 from pathlib import Path
 
@@ -22,28 +25,33 @@ log = logging.getLogger(__name__)
 
 PH_NAME = L.PH_NAME
 PH_COMPANY = L.PH_COMPANY
+from . import review as RV
+
+_EXPORT_LOCK = threading.RLock()
 
 
 def _rows(batch: M.Batch):
     """把条目转成管线要的结构。金额一律转 float，避免 Decimal 混入格式化。"""
     out = []
-    for it in batch.items:
-        if it.amount is None:
-            continue                      # 缺金额的不进台账，交付清单里会单独列出
+    for it in RV.selected(batch):
+        if it.amount is None or it.occurred_at is None:
+            raise ValueError(f"第 {it.seq} 笔缺少金额或消费时间，请补齐或暂缓")
         out.append({
             "seq": it.seq,
-            "date": (it.occurred_at or datetime.now()).date(),
+            "candidate_seq": it.seq,
+            "_when": it.occurred_at,
+            "date": it.occurred_at.date(),
             "amount": float(it.amount),
             "detail": it.detail or "",
             "category": it.category or "其他",
             "invoice": it.invoice.filename if it.invoice else None,
             "invoice_amount": float(it.invoice_amount)
             if it.invoice_amount is not None else None,
-            "note": it.note,
-            "shot": it.document.filename if it.document else None,
+            "note": _evidence_note(it),
+            "shot": f"{it.document.id}_{Path(it.document.filename).name}" if it.document else None,
             "_doc": it.document,
         })
-    out.sort(key=lambda r: (r["date"], r["seq"]))
+    out.sort(key=lambda r: (r["_when"], r["seq"]))
     for i, r in enumerate(out, 1):
         r["seq"] = i
     return out
@@ -61,7 +69,7 @@ def _images(rows, cache_dir):
             continue
         try:
             dst, _w, _h = L.make_thumb(str(src), cache_dir)
-            imgs[r["shot"]] = open(dst, "rb").read()
+            imgs[r["shot"]] = Path(dst).read_bytes()
         except Exception:
             log.warning("生成缩略图失败 %s", doc.filename, exc_info=True)
     return imgs
@@ -70,7 +78,12 @@ def _images(rows, cache_dir):
 def missing_fields(batch: M.Batch):
     """出表前的必填检查。缺什么如实报出，不放行也不猜。"""
     miss = []
-    n = sum(1 for it in batch.items if not (it.detail and it.category))
+    items = RV.selected(batch)
+    if RV.pending(batch):
+        miss.append("待核对条目（请决定纳入、排除或暂缓）")
+    if any(it.amount is None or it.occurred_at is None for it in items):
+        miss.append("金额或消费时间")
+    n = sum(1 for it in items if not (it.detail and it.category))
     if n:
         miss.append(f"{n} 笔还没填费用明细或类别")
     if not batch.requester or batch.requester == PH_NAME:
@@ -100,24 +113,37 @@ def _archive(session, batch, out_dir):
     from ..services.batch import trip_info
 
     mat = out_dir / "材料"
+    if mat.exists():
+        shutil.rmtree(mat)
     mat.mkdir(parents=True, exist_ok=True)
 
     entries = []
     inv_seqs = {}          # 发票可能覆盖多笔，先归拢再命名
-    for it in sorted(batch.items, key=lambda x: x.seq):
+    items = sorted(RV.selected(batch), key=lambda it: (it.occurred_at, it.seq))
+    seq_map = {it.seq: seq for seq, it in enumerate(items, 1)}
+    for it in items:
+        seq = seq_map[it.seq]
         d = it.document
         if d:
             when = it.occurred_at.strftime("%Y-%m-%d") if it.occurred_at else "无日期"
             amt = f"{float(it.amount):.2f}" if it.amount is not None else "无金额"
             ext = Path(d.rel_path).suffix or ".bin"
-            name = f"{it.seq:02d}_支付_{when}_{amt}{ext}"
+            name = f"{seq:02d}_支付_{when}_{amt}{ext}"
             if _copy(d, mat / name):
-                entries.append((name, f"第 {it.seq} 行的支付凭证"))
+                entries.append((name, f"第 {seq} 行的支付凭证"))
+        if d:
+            from sqlalchemy import select
+            for duplicate_id in session.scalars(select(M.PaymentDuplicate.document_id).where(
+                    M.PaymentDuplicate.canonical_id == d.id)):
+                duplicate = session.get(M.Document, duplicate_id)
+                name = f"{seq:02d}_同一交易原件_{duplicate.id}{Path(duplicate.rel_path).suffix}"
+                if _copy(duplicate, mat / name):
+                    entries.append((name, f"第 {seq} 行的其他支付截图，未重复计费"))
         if it.invoice:
-            inv_seqs.setdefault(it.invoice.id, []).append(it.seq)
+            inv_seqs.setdefault(it.invoice.id, []).append(seq)
 
     seen_inv = {}
-    for it in batch.items:
+    for it in RV.selected(batch):
         d = it.invoice
         if not d or d.id in seen_inv:
             continue
@@ -135,7 +161,7 @@ def _archive(session, batch, out_dir):
     used = {}
     for seq, t in trips.items():
         if t.get("itinerary_doc_id"):
-            used.setdefault(t["itinerary_doc_id"], []).append((seq, t.get("trip_n")))
+            used.setdefault(t["itinerary_doc_id"], []).append((seq_map[seq], t.get("trip_n")))
     for doc_id, pairs in used.items():
         d = session.get(M.Document, doc_id)
         if not d:
@@ -178,7 +204,7 @@ def _prepare(batch):
 
 def _invoice_list(batch):
     out, seen = [], set()
-    for it in batch.items:
+    for it in RV.selected(batch):
         d = it.invoice
         if d and d.id not in seen:
             seen.add(d.id)
@@ -212,17 +238,21 @@ def build_datasheet(session, batch: M.Batch):
     才做——先前是一步到底，用户看到明细表时台账早已生成，发现错了只能
     整批重来。
     """
+    errors = RV.validate(session, batch)
+    if errors:
+        raise ValueError("；".join(errors))
     rows, _cfg, out_dir, cache = _prepare(batch)
     images = _images(rows, str(cache))
     sheet = out_dir / "报销明细表.xlsx"
     st = MF.settle(rows, _invoice_list(batch))
     DS.build(_datasheet_rows(rows), images, st, str(sheet), cache_dir=str(cache))
+    _review_sheet(batch, sheet)
     batch.datasheet_path = str(sheet)
     session.commit()
     return str(sheet)
 
 
-def build_ledger(session, batch: M.Batch, out_name="费用报销台账.xlsx"):
+def _build_ledger(session, batch: M.Batch, out_name="费用报销台账.xlsx"):
     """第二段：出专用台账、归集材料、写交付清单。
 
     返回 (台账路径, 清单路径, 清单文本)。
@@ -237,20 +267,98 @@ def build_ledger(session, batch: M.Batch, out_name="费用报销台账.xlsx"):
     todo = [f for f in ("需求人", "经办人", "报销出账主体")
             if cfg[f] in (PH_NAME, PH_COMPANY)]
     text = MF.build_text(rows, st, cfg, out_name, todo_fields=todo,
-                         n_docs=len(invoices))
+                         n_docs=len(invoices), n_shots=sum(bool(r.get("shot")) for r in rows),
+                         materials_dir="材料")
 
     entries = _archive(session, batch, out_dir)
     if entries:
         text += "\n\n" + MF.materials_text(entries)
+    text += "\n\n" + review_text(batch)
     manifest = out_dir / "交付清单.txt"
     manifest.write_text(text, encoding="utf-8")
 
     batch.ledger_path = str(xlsx)
     batch.manifest_path = str(manifest)
+    from .batch import mark_used
+    mark_used(session, batch, commit=False)
     batch.status = M.B_DONE
     batch.finalized_at = datetime.now()
     session.commit()
     return str(xlsx), str(manifest), text
+
+
+def build_ledger(session, batch: M.Batch, out_name="费用报销台账.xlsx"):
+    """校验、占用和完成状态在同一事务中，失败时撤销占用。"""
+    with _EXPORT_LOCK:
+        try:
+            session.flush()
+            session.expire_all()
+            if batch.status == M.B_DONE and batch.ledger_path and batch.manifest_path:
+                if Path(batch.ledger_path).is_file() and Path(batch.manifest_path).is_file():
+                    return batch.ledger_path, batch.manifest_path, Path(batch.manifest_path).read_text(encoding="utf-8")
+            errors = RV.validate(session, batch, people=True)
+            if errors:
+                raise ValueError("；".join(errors))
+            keys = {key for it in RV.selected(batch) for key in RV.resources(session, it)}
+            for key in sorted(keys):
+                claim = session.get(M.ReimbursementClaim, key)
+                if claim and claim.batch_id != batch.id:
+                    raise ValueError(f"凭证已被批次 #{claim.batch_id} 使用")
+                if not claim:
+                    session.add(M.ReimbursementClaim(key=key, batch_id=batch.id))
+            session.flush()  # 数据库唯一约束阻止其他进程同时占用同一凭证。
+            from .invoice_usage import reserve
+            reserve(session, batch, RV.selected(batch))
+            return _build_ledger(session, batch, out_name)
+        except IntegrityError as exc:
+            session.rollback()
+            raise ValueError("凭证已被其他批次占用，请重新核对") from exc
+        except Exception:
+            session.rollback()
+            raise
+
+
+def _evidence_note(item):
+    notes = [item.note] if item.note else []
+    ev = item.evidence
+    if ev and ev.facts.get("amount_source") == "itinerary":
+        notes.append("仅有行程单，金额经用户确认；缺支付截图")
+    elif ev and ev.kind in ("payment_only", "ambiguous", "suspected_duplicate"):
+        notes.append("仅有支付截图，用户已确认纳入；无确定匹配的行程")
+    if ev and ev.facts.get("possible_duplicates"):
+        notes.append("疑似重复支付，经用户核对后分别纳入")
+    return "；".join(notes) or None
+
+
+def review_text(batch):
+    decisions = {"include": "纳入", "exclude": "排除", "defer": "暂缓", "pending": "待决定"}
+    lines = ["材料核对与决定"]
+    exported = {row["candidate_seq"]: row["seq"] for row in _rows(batch)}
+    for it in batch.items:
+        ev = it.evidence
+        if ev:
+            row = f"，导出第 {exported[it.seq]} 行" if it.seq in exported else ""
+            lines.append(f"候选 {it.seq}：{decisions[ev.decision]}{row}，{RV.LABELS[ev.kind]}，"
+                         f"{it.occurred_at or '时间未知'}，{it.amount if it.amount is not None else '金额未知'} 元，"
+                         f"{ev.facts.get('route') or ev.facts.get('filename') or ''}")
+    return "\n".join(lines)
+
+
+def _review_sheet(batch, path):
+    from openpyxl import load_workbook
+    wb = load_workbook(path)
+    ws = wb.create_sheet("材料核对")
+    ws.append(["候选序号", "导出行号", "决定", "材料情况", "时间", "金额", "来源或行程"])
+    exported = {row["candidate_seq"]: row["seq"] for row in _rows(batch)}
+    names = {"include": "纳入", "exclude": "排除", "defer": "暂缓", "pending": "待决定"}
+    for it in batch.items:
+        ev = it.evidence
+        if ev:
+            ws.append([it.seq, exported.get(it.seq), names[ev.decision], RV.LABELS[ev.kind], it.occurred_at,
+                       it.amount, ev.facts.get("route") or ev.facts.get("filename")])
+    for col in "ABCDEFG":
+        ws.column_dimensions[col].width = 24 if col != "G" else 50
+    wb.save(path)
 
 
 def build(session, batch: M.Batch, out_name="费用报销台账.xlsx"):

@@ -20,6 +20,8 @@ from sqlalchemy import func, select
 from ..db import models as M
 from ..db.base import SessionLocal
 from ..services import templates as TPL
+from ..services import review as RV
+from ..services import dedup
 from ..services.enrich import CATEGORIES
 from . import auth
 
@@ -122,8 +124,12 @@ def home(request: Request):
             return s.scalar(q) or 0
         unused_q = select(M.Document).where(
             M.Document.kind == M.KIND_PAYMENT,
-            M.Document.status.notin_([M.ST_USED, M.ST_EXCLUDED]))
+            M.Document.status.notin_([M.ST_USED, M.ST_EXCLUDED]),
+            M.Document.id.notin_(select(M.PaymentDuplicate.document_id)))
         unused = list(s.scalars(unused_q))
+        excluded = set(s.scalars(select(M.ReviewExclusion.key)))
+        unused = [d for d in unused if f"payment:{d.id}" not in excluded
+                  and dedup.order_key(d) not in excluded]
         stats = {
             "docs": cnt(), "payments": cnt(M.Document.kind == M.KIND_PAYMENT),
             "invoices": cnt(M.Document.kind == M.KIND_INVOICE),
@@ -209,29 +215,50 @@ def document_edit(request: Request, doc_id: int, saved: int = 0):
             return RedirectResponse("/admin/documents", status_code=302)
         pj = json.dumps(d.parsed, ensure_ascii=False, indent=2) if d.parsed else ""
         preview = preview_kind(d.rel_path)
+        duplicate = s.get(M.PaymentDuplicate, d.id)
+        related = list(s.scalars(select(M.PaymentDuplicate).where(
+            M.PaymentDuplicate.canonical_id == d.id)))
     return _page("document_edit.html", request, tab="docs", d=d, kinds=KINDS,
-                 parsed_json=pj, saved=saved, preview=preview)
+                 parsed_json=pj, saved=saved, preview=preview,
+                 duplicate=duplicate, related=related)
 
 
 @router.post("/documents/{doc_id}")
 def document_save(request: Request, doc_id: int, occurred_at: str = Form(""),
                   amount: str = Form(""), merchant: str = Form(""),
-                  kind: str = Form("")):
+                  kind: str = Form(""), order_no: str = Form(""),
+                  order_type: str = Form(""), payment_platform: str = Form("")):
     if not _guard(request):
         return auth.redirect_login()
     with SessionLocal() as s:
         d = s.get(M.Document, doc_id)
         if d:
-            d.occurred_at = _parse_dt(occurred_at)
-            d.amount = float(amount) if amount.strip() else None
+            if d.status == M.ST_USED:
+                return PlainTextResponse("凭证已报销，不能修改原始账目信息", status_code=409)
+            from decimal import Decimal, InvalidOperation
+            when = _parse_dt(occurred_at)
+            try:
+                money = Decimal(amount) if amount.strip() else None
+                if money is not None and (not money.is_finite() or money < 0):
+                    raise InvalidOperation
+            except InvalidOperation:
+                return PlainTextResponse("请输入有效的非负金额", status_code=400)
+            if occurred_at.strip() and when is None:
+                return PlainTextResponse("请输入有效的消费时间", status_code=400)
+            d.occurred_at = when
+            d.amount = money
             d.merchant = merchant.strip() or None
             if kind:
                 d.kind = kind
+            d.parsed = {**(d.parsed or {}), "order_no": order_no.strip(),
+                        "order_type": order_type.strip(),
+                        "payment_platform": payment_platform.strip()}
             # 人工补齐后自动解除待复核——否则用户改完还得再点一次
             if d.status == M.ST_NEEDS_REVIEW and d.amount is not None \
                     and d.occurred_at is not None:
                 d.status = M.ST_PARSED
                 d.parse_error = None
+            dedup.sync(s)
             s.commit()
     return RedirectResponse(f"/admin/documents/{doc_id}?saved=1", status_code=302)
 
@@ -257,26 +284,29 @@ def batches(request: Request):
             rows.append({
                 "id": b.id, "title": b.title, "status": b.status,
                 "requester": b.requester, "company": b.company,
-                "ledger_path": b.ledger_path, "n": len(b.items),
-                "total": float(sum(i.amount or 0 for i in b.items)),
+                "ledger_path": b.ledger_path, "n": len(RV.selected(b)),
+                "total": float(sum(i.amount or 0 for i in RV.selected(b))),
             })
     return _page("batches.html", request, tab="batches", batches=rows)
 
 
 @router.get("/batches/{batch_id}", response_class=HTMLResponse)
-def batch_detail(request: Request, batch_id: int, saved: int = 0):
+def batch_detail(request: Request, batch_id: int, saved: int = 0, msg: str = ""):
     if not _guard(request):
         return auth.redirect_login()
     with SessionLocal() as s:
         b = s.get(M.Batch, batch_id)
         if not b:
             return RedirectResponse("/admin/batches", status_code=302)
+        from ..services.batch import ensure_review
+        ensure_review(s, b)
         items = list(b.items)
-        total = float(sum(i.amount or 0 for i in items))
-        inv_total = float(sum(i.invoice_amount or 0 for i in items))
+        total = float(sum(i.amount or 0 for i in RV.selected(b)))
+        inv_total = float(sum(i.invoice_amount or 0 for i in RV.selected(b)))
     return _page("batch_detail.html", request, tab="batches", b=b, items=items,
                  total=total, inv_total=inv_total, categories=CATEGORIES,
-                 saved=saved)
+                 saved=saved, msg=msg, review_labels=RV.LABELS,
+                 decisions={"pending": "待决定", "include": "纳入", "exclude": "排除", "defer": "暂缓"})
 
 
 @router.post("/batches/{batch_id}/people")
@@ -287,6 +317,8 @@ async def batch_people(request: Request, batch_id: int):
     with SessionLocal() as s:
         b = s.get(M.Batch, batch_id)
         if b:
+            if b.status == M.B_DONE:
+                return PlainTextResponse("已完成批次不能修改", status_code=409)
             b.requester = (form.get("requester") or "").strip() or None
             b.handler = (form.get("handler") or "").strip() or None
             b.company = (form.get("company") or "").strip() or None
@@ -302,6 +334,8 @@ async def batch_items(request: Request, batch_id: int):
     with SessionLocal() as s:
         b = s.get(M.Batch, batch_id)
         if b:
+            if b.status == M.B_DONE:
+                return PlainTextResponse("已完成批次不能修改", status_code=409)
             for it in b.items:
                 d = form.get(f"detail_{it.seq}")
                 c = form.get(f"category_{it.seq}")
@@ -309,11 +343,98 @@ async def batch_items(request: Request, batch_id: int):
                     it.detail = d.strip() or None
                 if c is not None:
                     it.category = c.strip() or None
-            filled = sum(1 for it in b.items if it.detail and it.category)
+            items = RV.selected(b)
+            filled = sum(1 for it in items if it.detail and it.category)
             if b.status in (M.B_DRAFT, M.B_CONFIRMING):
-                b.status = M.B_READY if filled == len(b.items) else M.B_CONFIRMING
+                b.status = M.B_READY if items and filled == len(items) and not RV.pending(b) else M.B_CONFIRMING
+            b.datasheet_path = None
             s.commit()
     return RedirectResponse(f"/admin/batches/{batch_id}?saved=1", status_code=302)
+
+
+@router.post("/batches/{batch_id}/review")
+async def batch_review(request: Request, batch_id: int):
+    if not _guard(request):
+        return auth.redirect_login()
+    form = await request.form()
+    with SessionLocal() as s:
+        b = s.get(M.Batch, batch_id)
+        if not b:
+            return PlainTextResponse("批次不存在", status_code=404)
+        try:
+            RV.decide(s, b, [int(form.get("seq", "0"))], form.get("decision"))
+            s.commit()
+        except (ValueError, TypeError) as exc:
+            return RedirectResponse(f"/admin/batches/{batch_id}?msg={quote(str(exc))}", status_code=302)
+    return RedirectResponse(f"/admin/batches/{batch_id}?saved=1", status_code=302)
+
+
+@router.post("/batches/{batch_id}/refresh")
+def batch_refresh(request: Request, batch_id: int):
+    if not _guard(request):
+        return auth.redirect_login()
+    from ..services.batch import refresh_review
+    with SessionLocal() as s:
+        b = s.get(M.Batch, batch_id)
+        if not b:
+            return PlainTextResponse("批次不存在", status_code=404)
+        try:
+            refresh_review(s, b)
+        except ValueError as exc:
+            return PlainTextResponse(str(exc), status_code=409)
+    return RedirectResponse(f"/admin/batches/{batch_id}?saved=1", status_code=302)
+
+
+@router.post("/batches/{batch_id}/pair")
+async def batch_pair(request: Request, batch_id: int):
+    if not _guard(request):
+        return auth.redirect_login()
+    form = await request.form()
+    with SessionLocal() as s:
+        b = s.get(M.Batch, batch_id)
+        if not b:
+            return PlainTextResponse("批次不存在", status_code=404)
+        try:
+            RV.pair(s, b, int(form.get("payment_seq", "0")), int(form.get("trip_seq", "0")))
+            s.commit()
+        except (ValueError, TypeError) as exc:
+            return RedirectResponse(f"/admin/batches/{batch_id}?msg={quote(str(exc))}", status_code=302)
+    return RedirectResponse(f"/admin/batches/{batch_id}?saved=1", status_code=302)
+
+
+@router.post("/batches/{batch_id}/facts")
+async def batch_facts(request: Request, batch_id: int):
+    if not _guard(request):
+        return auth.redirect_login()
+    from decimal import Decimal, InvalidOperation
+    form = await request.form()
+    with SessionLocal() as s:
+        b = s.get(M.Batch, batch_id)
+        if not b:
+            return PlainTextResponse("批次不存在", status_code=404)
+        try:
+            text = (form.get("occurred_at") or "").strip()
+            when = _parse_dt(text)
+            if text and when is None:
+                raise ValueError("请输入有效的消费时间")
+            amount = Decimal(form["amount"]) if form.get("amount") else None
+            RV.correct_trip(s, b, int(form.get("seq", "0")), amount, when)
+            s.commit()
+        except (ValueError, TypeError, InvalidOperation) as exc:
+            return RedirectResponse(f"/admin/batches/{batch_id}?msg={quote(str(exc))}", status_code=302)
+    return RedirectResponse(f"/admin/batches/{batch_id}?saved=1", status_code=302)
+
+
+@router.post("/documents/{doc_id}/duplicate")
+def document_duplicate(request: Request, doc_id: int, action: str = Form(...)):
+    if not _guard(request):
+        return auth.redirect_login()
+    with SessionLocal() as s:
+        try:
+            dedup.resolve(s, doc_id, action)
+        except ValueError as exc:
+            return PlainTextResponse(str(exc), status_code=409)
+    return RedirectResponse(f"/admin/documents/{doc_id}?saved=1", status_code=302)
 
 
 # ---------- 模版 ----------

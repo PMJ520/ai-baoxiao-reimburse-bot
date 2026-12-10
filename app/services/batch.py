@@ -5,13 +5,13 @@
 费用明细与费用类别由对话层补全后写回 ExpenseItem。
 """
 from datetime import datetime
+import math
 
-from sqlalchemy import select
+from sqlalchemy import select, or_
 
 from .. import storage
 from ..db import models as M
 from ..pipeline import matcher as MT
-from ..pipeline import rules as R
 from ..pipeline.parsers import parse_itinerary
 
 
@@ -26,11 +26,17 @@ def collect(session, start: datetime, end: datetime, include_used=False):
     def q(kind):
         stmt = select(M.Document).where(M.Document.kind == kind)
         if kind == M.KIND_PAYMENT:
-            stmt = stmt.where(M.Document.occurred_at.between(start, end))
+            stmt = stmt.where(or_(M.Document.occurred_at.between(start, end),
+                                     M.Document.occurred_at.is_(None)))
         if not include_used:
-            stmt = stmt.where(M.Document.status != M.ST_USED,
-                              M.Document.status != M.ST_EXCLUDED)
-        return list(session.scalars(stmt.order_by(M.Document.occurred_at)))
+            stmt = stmt.where(M.Document.status != M.ST_EXCLUDED)
+            if kind != M.KIND_INVOICE:
+                stmt = stmt.where(M.Document.status != M.ST_USED)
+        docs = list(session.scalars(stmt.order_by(M.Document.occurred_at)))
+        if kind == M.KIND_INVOICE and not include_used:
+            from .invoice_usage import available
+            docs = [d for d in docs if d.amount is None or available(session, d) > 0]
+        return docs
 
     return q(M.KIND_PAYMENT), q(M.KIND_INVOICE), q(M.KIND_ITINERARY)
 
@@ -43,71 +49,133 @@ def _itineraries(docs):
             try:
                 it = parse_itinerary(str(storage.abs_path(d.rel_path)))
             except Exception:
-                continue
+                it = {"rows": [{"time": "", "amt": None,
+                                "route": "行程单解析失败，请检查原件"}], "total": None}
         rows = []
-        for r in it.get("rows", []):
+        for index, r in enumerate(it.get("rows", [])):
             try:
-                rows.append({"time_dt": datetime.strptime(r["time"], "%Y-%m-%d %H:%M"),
-                             "amt": r["amt"], "route": r.get("route", ""),
+                when = datetime.strptime(r.get("time") or "", "%Y-%m-%d %H:%M")
+            except (ValueError, TypeError):
+                when = None
+            try:
+                amount = float(r["amt"]) if r.get("amt") is not None else None
+                if amount is not None and (not math.isfinite(amount) or amount < 0):
+                    amount = None
+            except (ValueError, TypeError):
+                amount = None
+            rows.append({"time_dt": when,
+                             "amt": amount, "route": r.get("route", ""),
                              "car": r.get("car", ""),
                              # 带上来源：归档时要说清本次用了这份行程单的哪几趟，
                              # 剩下的趟次往往属于别的批次
-                             "doc_id": d.id, "n": r.get("n")})
-            except (ValueError, KeyError):
-                continue
+                             "doc_id": d.id, "n": r.get("n"),
+                             "trip_key": f"trip:{d.sha256}:{index}",
+                             "filename": d.filename})
         if rows:
             out.append({"doc_id": d.id, "file": d.filename,
-                        "total": it["total"], "rows": rows})
+                        "total": it.get("total"), "rows": rows})
     return out
 
 
-def _attach_trips(pays, itins):
-    """把行程单里的起止地点贴到对应的支付记录上。
-
-    这些是单据里白纸黑字写着的事实，不该再去问用户。匹配不唯一时留空，
-    让它走"需要你补充"的正常流程——宁可多问一句，不能张冠李戴。
-    """
-    rows = [r for it in itins for r in it["rows"]]
-    for p in pays:
-        trip = MT.find_trip(rows, p.get("occurred_at"), p.get("amount"))
-        if trip:
-            p["route"] = trip.get("route") or ""
-            p["car"] = trip.get("car") or ""
-
-
 def reconcile(session, start: datetime, end: datetime):
-    """核对：返回配对结果、分摊方案、待办与金额汇总。不写库，纯计算。"""
+    """按消费周期双向核对，保留单边记录供用户决定。"""
+    from . import dedup
+    if start > end:
+        raise ValueError("起始时间不能晚于结束时间")
+    dedup.sync(session)
     pay_docs, inv_docs, itin_docs = collect(session, start, end)
-    pays = [_doc_dict(d) for d in pay_docs]
+    duplicate_ids = set(session.scalars(select(M.PaymentDuplicate.document_id)))
+    pays = [_doc_dict(d) for d in pay_docs if d.id not in duplicate_ids]
     invs = [_doc_dict(d) for d in inv_docs]
-
-    pays, _ = MT.match(pays, invs)                       # 先 1:1 等额
-    unmatched = [v for v in invs
-                 if not any(p["invoice_id"] == v["id"] for p in pays)]
-
+    from .invoice_usage import available
+    for inv, doc in zip(invs, inv_docs):
+        inv["available_amount"] = float(available(session, doc))
     itins = _itineraries(itin_docs)
-    _attach_trips(pays, itins)                           # 起止地点等已知信息回填
-    plans, alloc_gaps = MT.plan_allocation(pays, unmatched, itins)
+    all_rows = [r for it in itins for r in it["rows"]]
+    excluded_keys = set(session.scalars(select(M.ReviewExclusion.key)))
+    used_keys = set(session.scalars(select(M.ReimbursementClaim.key))) | excluded_keys
+    pays = [p for p in pays if f"payment:{p['id']}" not in used_keys
+            and dedup.order_key(session.get(M.Document, p["id"])) not in used_keys]
+    # 兼容旧版本已经报销但尚无行程占用记录的数据。
+    for doc in session.scalars(select(M.Document).where(
+            M.Document.kind == M.KIND_PAYMENT, M.Document.status == M.ST_USED)):
+        trip = MT.find_trip(all_rows, doc.occurred_at, doc.amount)
+        if trip:
+            used_keys.add(trip["trip_key"])
+    rows = [r for r in all_rows if (r["time_dt"] is None or start <= r["time_dt"] <= end)
+            and r["trip_key"] not in used_keys]
+    candidates = []
+    links = {}
+    for p in pays:
+        hits = [r for r in rows if MT.find_trip([r], p["occurred_at"], p["amount"])]
+        links[p["id"]] = hits
+    used_trips = set()
+    for p in pays:
+        hits = links[p["id"]]
+        unique = (len(hits) == 1 and
+                  sum(hits[0] in rs for rs in links.values()) == 1)
+        kind = "matched" if unique else ("ambiguous" if hits else "payment_only")
+        if p["amount"] is None or p["occurred_at"] is None:
+            kind = "unparsed"
+        trip = hits[0] if unique else None
+        facts = {"amount_source": "payment", "filename": p["filename"]}
+        blocked = [r["trip_key"] for r in all_rows
+                   if r["trip_key"] in used_keys and
+                   MT.find_trip([r], p["occurred_at"], p["amount"])]
+        if blocked:
+            facts["blocked_resources"] = blocked
+            kind, unique, trip = "already_used", False, None
+        suspects = [other["id"] for other in pays if other["id"] != p["id"]
+                    and p["amount"] is not None and p["amount"] == other["amount"]
+                    and p["occurred_at"] and other["occurred_at"]
+                    and abs((p["occurred_at"] - other["occurred_at"]).total_seconds()) <= 60]
+        if suspects:
+            facts["possible_duplicates"] = suspects
+            if not unique and kind != "unparsed":
+                kind = "suspected_duplicate" if not hits else "ambiguous"
+        if trip:
+            used_trips.add(trip["trip_key"])
+            facts.update(route=trip["route"], car=trip["car"], trip_n=trip["n"])
+        if hits and not unique:
+            facts["possible_trips"] = [r["trip_key"] for r in hits]
+        candidates.append({**p, "kind": kind, "decision": "include" if unique else "pending",
+                           "trip": trip, "facts": facts})
+    for trip in rows:
+        if trip["trip_key"] in used_trips:
+            continue
+        possible = [pid for pid, rs in links.items() if trip in rs]
+        candidates.append({"id": trip["trip_key"], "amount": trip["amt"],
+                           "occurred_at": trip["time_dt"], "merchant": trip["route"],
+                           "filename": trip["filename"], "status": M.ST_PARSED,
+                           "kind": ("unparsed" if trip["time_dt"] is None or trip["amt"] is None else
+                                    "ambiguous" if possible else "trip_only"),
+                           "decision": "pending", "trip": trip,
+                           "facts": {"amount_source": "itinerary", "route": trip["route"],
+                                     "car": trip["car"], "trip_n": trip["n"],
+                                     "possible_payments": possible,
+                                     "filename": trip["filename"]}})
+    candidates, unmatched = MT.match(candidates, invs)
+    # 汇总分摊使用确定的行程关系；不再仅凭相近时间覆盖其他凭证。
+    plans, alloc_gaps = MT.plan_allocation(candidates, unmatched, itins)
     checks = []
-    for pl in plans:                                      # B：单据驱动自动分摊
-        pays, chk = MT.allocate_invoice(pays, pl["invoice"], pl["shares"])
-        chk["source_doc_id"] = pl["source_doc_id"]
-        chk["matched"] = pl["matched"]
-        chk["expected"] = pl["expected"]
-        checks.append(chk)
-
-    still_unmatched = [v for v in invs
-                       if not any(p["invoice_id"] == v["id"] for p in pays)]
-    gaps = MT.find_gaps(pays, []) + alloc_gaps            # A：交对话确认
-    for fn in R.for_categories([]):                       # 领域规则（按类型可扩展）
-        gaps.extend(fn(pays) or [])
-    return {
-        "period": [start, end],
-        "payments": pays, "invoices": invs,
-        "unmatched_invoices": still_unmatched,
-        "allocations": checks, "gaps": gaps,
-        "summary": MT.summarize(pays, invs),
-    }
+    for plan in plans:
+        candidates, check = MT.allocate_invoice(candidates, plan["invoice"], plan["shares"])
+        check.update(source_doc_id=plan["source_doc_id"], matched=plan["matched"], expected=plan["expected"])
+        checks.append(check)
+    from .review import LABELS
+    gaps = [{"type": c["kind"], "candidate_id": c["id"],
+             "message": f"{LABELS[c['kind']]}：{c['occurred_at'] or '时间未知'}，"
+                        f"{c['amount'] if c['amount'] is not None else '金额未知'} 元，"
+                        f"{c['facts'].get('route') or c.get('merchant') or c['filename']}"}
+            for c in candidates if c["decision"] == "pending"]
+    gaps += alloc_gaps
+    payment_rows = [c for c in candidates if isinstance(c["id"], int)]
+    return {"period": [start, end], "payments": payment_rows, "candidates": candidates,
+            "invoices": invs, "allocations": checks, "gaps": gaps,
+            "unmatched_trips": [c for c in candidates if not isinstance(c["id"], int)],
+            "unmatched_payments": [c for c in payment_rows if c["kind"] != "matched"],
+            "unmatched_invoices": [v for v in invs if not any(c["invoice_id"] == v["id"] for c in candidates)],
+            "summary": MT.summarize(payment_rows, invs)}
 
 
 def create_batch(session, start, end, owner=None, title=None, platform="feishu"):
@@ -129,16 +197,121 @@ def create_batch(session, start, end, owner=None, title=None, platform="feishu")
                          or (prof.company if prof else None)))
     session.add(b)
     session.flush()
-    for i, p in enumerate(rec["payments"], 1):
+    for i, p in enumerate(rec["candidates"], 1):
         paid = p.get("amount")
         cov = p.get("invoice_amount")
         b.items.append(M.ExpenseItem(
-            seq=i, document_id=p["id"], invoice_document_id=p.get("invoice_id"),
+            seq=i, document_id=p["id"] if isinstance(p["id"], int) else None,
+            invoice_document_id=p.get("invoice_id"),
             occurred_at=p.get("occurred_at"), amount=paid, invoice_amount=cov,
             voucher_type=_voucher(paid, cov),
+            evidence=M.ItemEvidence(
+                kind=p["kind"], decision=p["decision"],
+                itinerary_document_id=p["trip"]["doc_id"] if p.get("trip") else None,
+                trip_key=p["trip"]["trip_key"] if p.get("trip") else None,
+                facts=p["facts"]),
         ))
     session.commit()
     return b, rec
+
+
+def ensure_review(session, batch):
+    """旧草稿首次打开时补建双向核对，保留已填写明细与原候选序号。"""
+    if batch.status == M.B_DONE or not any(it.evidence is None for it in batch.items):
+        return
+    if batch.period_start is None or batch.period_end is None:
+        for it in batch.items:
+            if it.evidence is None:
+                it.evidence = M.ItemEvidence(kind="unparsed", decision="pending", facts={})
+        session.commit()
+        return
+    rec = reconcile(session, batch.period_start, batch.period_end)
+    by_doc = {c["id"]: c for c in rec["candidates"] if isinstance(c["id"], int)}
+    old_docs = {it.document_id for it in batch.items if it.document_id}
+    for it in batch.items:
+        if it.evidence:
+            continue
+        c = by_doc.get(it.document_id)
+        trip = c.get("trip") if c else None
+        it.evidence = M.ItemEvidence(
+            kind=c["kind"] if c else "payment_only",
+            decision=c["decision"] if c else "pending",
+            itinerary_document_id=trip["doc_id"] if trip else None,
+            trip_key=trip["trip_key"] if trip else None,
+            facts=c["facts"] if c else {"amount_source": "payment"})
+    seq = max((it.seq for it in batch.items), default=0)
+    for c in rec["candidates"]:
+        if isinstance(c["id"], int):
+            if c["id"] in old_docs:
+                continue
+        elif any(it.evidence and it.evidence.trip_key == c["id"] for it in batch.items):
+            continue
+        seq += 1
+        trip = c.get("trip")
+        batch.items.append(M.ExpenseItem(seq=seq,
+            document_id=c["id"] if isinstance(c["id"], int) else None,
+            occurred_at=c["occurred_at"], amount=c["amount"],
+            invoice_document_id=c.get("invoice_id"), invoice_amount=c.get("invoice_amount"),
+            voucher_type=_voucher(c["amount"], c.get("invoice_amount")),
+            evidence=M.ItemEvidence(kind=c["kind"], decision=c["decision"], facts=c["facts"],
+                itinerary_document_id=trip["doc_id"] if trip else None,
+                trip_key=trip["trip_key"] if trip else None)))
+    batch.datasheet_path = None
+    session.commit()
+
+
+def refresh_review(session, batch):
+    """补传材料后刷新未完成批次，保留候选序号、明细及人工决定。"""
+    from .review import ensure_editable
+    ensure_editable(batch)
+    if batch.period_start is None or batch.period_end is None:
+        return
+    rec = reconcile(session, batch.period_start, batch.period_end)
+    by_doc = {it.document_id: it for it in batch.items if it.document_id}
+    by_trip = {it.evidence.trip_key: it for it in batch.items
+               if not it.document_id and it.evidence and it.evidence.trip_key}
+    seq = max((it.seq for it in batch.items), default=0)
+    matched_trips = {}
+    for candidate in rec["candidates"]:
+        trip = candidate.get("trip")
+        doc_id = candidate["id"] if isinstance(candidate["id"], int) else None
+        item = by_doc.get(doc_id) if doc_id else by_trip.get(candidate["id"])
+        if item is None and doc_id and trip:
+            item = by_trip.get(trip["trip_key"])
+        if item is None:
+            seq += 1
+            item = M.ExpenseItem(seq=seq)
+            batch.items.append(item)
+        ev = item.evidence
+        decision = ev.decision if ev and ev.decision != "pending" else candidate["decision"]
+        corrected = ev and ev.facts.get("corrected_by_user") and not doc_id
+        old_facts = {k: v for k, v in ev.facts.items() if k != "source_changed"} if ev else {}
+        if ev is None:
+            ev = M.ItemEvidence(kind=candidate["kind"], decision=decision, facts={})
+            item.evidence = ev
+        ev.kind, ev.decision = candidate["kind"], decision
+        ev.facts = {**old_facts, **candidate["facts"]}
+        ev.itinerary_document_id = trip["doc_id"] if trip else None
+        ev.trip_key = trip["trip_key"] if trip else None
+        item.document_id = doc_id
+        item.document = session.get(M.Document, doc_id) if doc_id else None
+        if not corrected:
+            item.amount, item.occurred_at = candidate["amount"], candidate["occurred_at"]
+        elif item.amount is not None and item.occurred_at:
+            ev.kind = "trip_only"
+        item.invoice_document_id = candidate.get("invoice_id")
+        item.invoice = session.get(M.Document, item.invoice_document_id) if item.invoice_document_id else None
+        item.invoice_amount = candidate.get("invoice_amount")
+        item.voucher_type = _voucher(item.amount, item.invoice_amount)
+        if doc_id and trip:
+            matched_trips[trip["trip_key"]] = item.seq
+    for item in batch.items:
+        if not item.document_id and item.evidence and item.evidence.trip_key in matched_trips:
+            item.evidence.decision = "exclude"
+            item.evidence.facts = {**item.evidence.facts,
+                                   "linked_to": matched_trips[item.evidence.trip_key]}
+    batch.datasheet_path = None
+    session.commit()
 
 
 def _voucher(paid, covered):
@@ -149,21 +322,29 @@ def _voucher(paid, covered):
     return "发票"
 
 
-def mark_used(session, batch: M.Batch):
+def mark_used(session, batch: M.Batch, *, commit=True):
     """把批次涉及的文件标记为已使用——防止下次整理重复计入。"""
-    ids = {it.document_id for it in batch.items if it.document_id}
-    ids |= {it.invoice_document_id for it in batch.items if it.invoice_document_id}
+    from .review import selected
+    items = selected(batch)
+    ids = {it.document_id for it in items if it.document_id}
+    ids |= {it.invoice_document_id for it in items if it.invoice_document_id}
+    ids |= set(session.scalars(select(M.PaymentDuplicate.document_id).where(
+        M.PaymentDuplicate.canonical_id.in_(ids))))
     for d in session.scalars(select(M.Document).where(M.Document.id.in_(ids))):
-        d.status = M.ST_USED
-    session.commit()
+        if d.kind == M.KIND_INVOICE:
+            from .invoice_usage import available
+            d.status = M.ST_USED if available(session, d) == 0 else M.ST_PARSED
+        else:
+            d.status = M.ST_USED
+    if commit:
+        session.commit()
 
 
 def trip_info(session, batch):
     """批次内每笔支付对应的行程信息，键为条目 seq。
 
-    不落库：行程单本身就是权威来源，按时间金额回查即可，免得同一份事实
-    存两处还要考虑迁移。不按周期过滤——匹配靠金额相等加时间窗口，
-    且命中不唯一时会放弃，跨周期误配的风险低于漏配。
+    优先使用组批与人工核对时保存的关联，避免导出时猜成另一趟。
+    只有旧版已完成的批次缺少关联时，才回退到时间金额唯一匹配。
     """
     docs = list(session.scalars(
         select(M.Document).where(M.Document.kind == M.KIND_ITINERARY)))
@@ -171,7 +352,13 @@ def trip_info(session, batch):
     if not rows:
         return {}
     out = {}
-    for it in batch.items:
+    from .review import selected
+    for it in selected(batch):
+        if it.evidence:
+            ev = it.evidence
+            if ev.itinerary_document_id:
+                out[it.seq] = {**ev.facts, "itinerary_doc_id": ev.itinerary_document_id}
+            continue
         trip = MT.find_trip(rows, it.occurred_at,
                             float(it.amount) if it.amount is not None else None)
         if trip and trip.get("route"):

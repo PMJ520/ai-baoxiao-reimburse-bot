@@ -44,4 +44,8 @@ def init_db():
     for d in (settings.data_dir, settings.blob_dir, settings.out_dir):
         d.mkdir(parents=True, exist_ok=True)
     Base.metadata.create_all(engine)
+    from ..services import dedup
+    with SessionLocal() as session:
+        dedup.sync(session)
+        session.commit()
     return engine

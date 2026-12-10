@@ -1,0 +1,527 @@
+"""使用临时数据库与原件的报销流程回归测试，不连接 IM/OCR/模型服务。"""
+import hashlib
+import json
+import logging
+import os
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+# 导入配置前固定隔离目录，避免接触开发者的真实数据库。
+_BOOT = tempfile.TemporaryDirectory(prefix='expense-hub-tests-')
+os.environ['DATA_DIR'] = _BOOT.name
+os.environ['API_TOKEN'] = 'regression-api-token'
+os.environ['ADMIN_PASSWORD'] = 'old-password'
+os.environ.pop('DB_URL', None)
+
+from fastapi.testclient import TestClient
+from openpyxl import load_workbook
+from PIL import Image
+from sqlalchemy import select
+
+from app.config import settings
+from app.db import base as DB, models as M
+from app.services import batch as B, export as EX, review as RV, ingest, dedup, settings_store as ST
+from app.pipeline import matcher as MT, parsers
+from app.admin import auth
+from app.main import app
+from app.conversation import handlers as H, state as S
+
+logging.disable(logging.CRITICAL)
+
+
+class Channel:
+    name = 'feishu'
+    def __init__(self): self.messages = []
+    def send_text(self, *args): self.messages.append(args)
+    def send_file(self, *args): self.messages.append(args)
+    def send_post(self, *args): self.messages.append(args)
+
+
+class RegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='expense-hub-case-')
+        object.__setattr__(settings, 'data_dir', Path(self.tmp.name))
+        self.engine = DB._make_engine()
+        DB.engine = self.engine
+        DB.SessionLocal.configure(bind=self.engine)
+        DB.init_db()
+        self.s = DB.SessionLocal()
+        self.now = datetime(2026, 7, 1, 9)
+        self.counter = 0
+
+    def tearDown(self):
+        self.s.close()
+        self.engine.dispose()
+        self.tmp.cleanup()
+
+    def document(self, amount=10, when='default', kind=M.KIND_PAYMENT, parsed=None, status=M.ST_PARSED):
+        self.counter += 1
+        filename = f'file-{self.counter}.png' if kind == M.KIND_PAYMENT else f'file-{self.counter}.pdf'
+        path = settings.blob_dir / filename
+        if kind == M.KIND_PAYMENT: Image.new('RGB', (12, 20), 'white').save(path)
+        else: path.write_bytes(b'fixture-original')
+        d = M.Document(sha256=hashlib.sha256(str(self.counter).encode()).hexdigest(),
+            filename=filename, rel_path=filename, kind=kind, status=status, amount=amount,
+            occurred_at=self.now if when == 'default' else when, parsed=parsed or {})
+        self.s.add(d); self.s.commit()
+        return d
+
+    def trips(self, n, when=None):
+        start = when or self.now
+        rows = [{'n':i+1, 'time':(start+timedelta(hours=i, minutes=5)).strftime('%Y-%m-%d %H:%M'),
+                 'amt':10, 'route':f'A{i} → B{i}'} for i in range(n)]
+        return self.document(None, kind=M.KIND_ITINERARY, parsed={'rows':rows, 'total':n*10})
+
+    def batch(self):
+        return B.create_batch(self.s, self.now-timedelta(days=1), self.now+timedelta(days=4))[0]
+
+    def ready(self, batch):
+        RV.decide(self.s, batch, [i.seq for i in batch.items], 'include')
+        for it in batch.items: it.detail='出差交通'; it.category='交通费'
+        batch.requester=batch.handler='测试'
+        self.s.commit()
+        return batch
+
+    def test_duplicate_drafts_cannot_both_finalize(self):
+        self.document(60)
+        first, second = self.ready(self.batch()), self.ready(self.batch())
+        paths = EX.build_ledger(self.s, first)
+        self.assertEqual(first.status, M.B_DONE)
+        self.assertEqual(paths, EX.build_ledger(self.s, first))
+        with self.assertRaisesRegex(ValueError, '报销|使用'):
+            EX.build_ledger(self.s, second)
+        self.assertEqual(second.status, M.B_DRAFT)
+
+    def test_concurrent_drafts_one_winner(self):
+        self.document(60)
+        ids = [self.ready(self.batch()).id for _ in range(2)]
+        def export(bid):
+            with DB.SessionLocal() as s:
+                try: EX.build_ledger(s, s.get(M.Batch, bid)); return True
+                except ValueError: return False
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(export, ids)), [False, True])
+
+    def test_failed_render_releases_claims_and_preserves_status(self):
+        d = self.document(60); b=self.ready(self.batch())
+        with patch('app.services.export._render_ledger', side_effect=RuntimeError('render failed')):
+            with self.assertRaises(RuntimeError): EX.build_ledger(self.s,b)
+        self.assertEqual(list(self.s.scalars(select(M.ReimbursementClaim))), [])
+        self.assertEqual(d.status, M.ST_PARSED)
+        self.assertNotEqual(b.status,M.B_DONE)
+
+    def test_amend_immediate_export_excludes_removed_rows(self):
+        self.document(60); self.document(70, self.now+timedelta(hours=1))
+        b=self.ready(self.batch())
+        c=M.Conversation(platform='feishu',chat_id='chat',state=S.SHEET_REVIEW,context={},batch_id=b.id)
+        self.s.add(c);self.s.commit()
+        with patch('app.services.llm.get_client',return_value=SimpleNamespace(
+                complete=lambda *a,**k:json.dumps({'keep_only':[1]}))):
+            H._amend(Channel(),self.s,c,SimpleNamespace(text='只保留第1笔',chat_id='chat'))
+        self.assertEqual(len(RV.selected(b)),1)
+        self.assertEqual(len(b.items),2)  # 暂缓决定留存，避免丢失审计记录。
+        ws=load_workbook(b.datasheet_path)['报销明细']
+        self.assertEqual(ws.cell(2,3).value,60)
+        self.assertEqual(ws.cell(3,2).value,'合计')
+        self.assertEqual(b.items[1].evidence.decision,'defer')
+
+    def test_allocations_do_not_overwrite_each_other(self):
+        pays=[{'id':1,'amount':60,'occurred_at':self.now,'invoice_id':None},
+              {'id':2,'amount':70,'occurred_at':self.now+timedelta(minutes=10),'invoice_id':None}]
+        invs=[{'id':10,'amount':90},{'id':11,'amount':110}]
+        trips=[{'doc_id':20,'total':90,'rows':[{'time_dt':self.now+timedelta(minutes=1),'amt':40},
+                    {'time_dt':self.now+timedelta(minutes=11),'amt':50}]},
+               {'doc_id':21,'total':110,'rows':[{'time_dt':self.now+timedelta(minutes=1),'amt':50},
+                    {'time_dt':self.now+timedelta(minutes=11),'amt':60}]}]
+        plans,_=MT.plan_allocation(pays,invs,trips)
+        assigned={}
+        for plan in plans:
+            for pid in plan['shares']:
+                self.assertNotIn(pid,assigned)
+                assigned[pid]=plan['invoice']['id']
+            pays,_=MT.allocate_invoice(pays,plan['invoice'],plan['shares'])
+        p=[{'id':1,'amount':20,'invoice_id':10}]
+        with self.assertRaises(ValueError): MT.allocate_invoice(p,{'id':11,'amount':20},{1:20})
+
+    def test_missing_amount_and_time_block_both_exports(self):
+        d=self.document(None, None, status=M.ST_NEEDS_REVIEW)
+        b=self.ready(self.batch())
+        self.assertEqual(len(b.items),1)
+        for export in (EX.build_datasheet, EX.build_ledger):
+            with self.assertRaisesRegex(ValueError,'金额|时间'): export(self.s,b)
+        self.assertNotEqual(d.status,M.ST_USED)
+        d.amount=25;d.occurred_at=self.now;d.status=M.ST_PARSED;self.s.commit()
+        EX.build_ledger(self.s,b)
+        self.assertEqual(b.items[0].amount,25)
+
+    def test_deferred_invalid_record_does_not_block_or_get_used(self):
+        valid=self.document(60); invalid=self.document(None,None,status=M.ST_NEEDS_REVIEW)
+        b=self.batch(); self.ready(b)
+        RV.decide(self.s,b,[it.seq for it in b.items if it.document_id==invalid.id],'defer')
+        self.s.commit(); EX.build_ledger(self.s,b)
+        self.assertEqual(valid.status,M.ST_USED)
+        self.assertNotEqual(invalid.status,M.ST_USED)
+
+    def test_password_change_revokes_all_sessions(self):
+        token=auth.make_token('admin')
+        self.assertEqual(auth.verify(token),'admin')
+        ST.set_admin_password(self.s,'new-password')
+        self.assertIsNone(auth.verify(token))
+        self.assertEqual(auth.verify(auth.make_token('admin')),'admin')
+        client=TestClient(app);client.cookies.set(auth.COOKIE,token)
+        self.assertEqual(client.get('/admin/settings',follow_redirects=False).status_code,302)
+        self.assertIsNone(auth.verify('admin:not-a-time:invalid'))
+
+    def test_thirty_trips_twenty_payments_lists_ten(self):
+        for i in range(20): self.document(10,self.now+timedelta(hours=i))
+        self.trips(30)
+        b=self.batch()
+        self.assertEqual(len(b.items),30)
+        self.assertEqual(len(RV.selected(b)),20)
+        self.assertEqual(len(RV.pending(b)),10)
+        self.assertTrue(all(i.evidence.kind=='trip_only' for i in RV.pending(b)))
+        RV.decide(self.s,b,[i.seq for i in RV.pending(b)],'include')
+        for i in b.items:i.detail='交通';i.category='交通费'
+        b.requester=b.handler='测试';self.s.commit()
+        EX.build_datasheet(self.s,b)
+        ws=load_workbook(b.datasheet_path)['材料核对']
+        self.assertEqual(ws.max_row,31)
+        text=EX.build_ledger(self.s,b)[2]
+        self.assertIn('缺支付截图',text)
+        self.assertTrue(all(i.document_id is None for i in b.items[20:]))
+        # 完成后行程资源不会在下次整理时变成新的单边候选。
+        later=self.batch()
+        self.assertEqual(len(later.items),0)
+
+    def test_thirty_payments_twenty_trips_lists_ten(self):
+        for i in range(30): self.document(10,self.now+timedelta(hours=i))
+        self.trips(20)
+        b=self.batch()
+        self.assertEqual(len(b.items),30)
+        self.assertEqual(len(RV.pending(b)),10)
+        self.assertTrue(all(i.evidence.kind=='payment_only' for i in RV.pending(b)))
+
+    def test_itinerary_only_and_period_filter(self):
+        self.trips(30)
+        b,_=B.create_batch(self.s,self.now,self.now+timedelta(hours=9,minutes=30))
+        self.assertEqual(len(b.items),10)
+        self.assertEqual(len(RV.pending(b)),10)
+        with self.assertRaisesRegex(ValueError,'核对'):EX.build_datasheet(self.s,b)
+
+    def test_ambiguity_is_not_guessed_and_explicit_pair_works(self):
+        self.document(10);self.document(10)
+        self.trips(1)
+        b=self.batch()
+        self.assertEqual(len(RV.pending(b)),3)
+        pay=next(i for i in b.items if i.document_id)
+        trip=next(i for i in b.items if not i.document_id)
+        RV.pair(self.s,b,pay.seq,trip.seq)
+        other=next(i for i in b.items if i.document_id and i.id!=pay.id)
+        RV.decide(self.s,b,[other.seq],'defer')
+        self.assertEqual(len(RV.selected(b)),1)
+        self.assertEqual(pay.evidence.kind,'matched')
+
+    def test_same_order_different_images_only_one_expense(self):
+        parsed={'order_no':'AB-12345678','order_type':'订单号','payment_platform':'alipay'}
+        a=self.document(10,parsed=parsed);b=self.document(10,parsed=parsed)
+        batch=self.batch()
+        self.assertEqual(len(batch.items),1)
+        link=self.s.get(M.PaymentDuplicate,b.id)
+        self.assertEqual(link.canonical_id,a.id)
+        self.assertFalse(link.conflict)
+
+    def test_order_conflicts_block_export_until_review(self):
+        parsed={'order_no':'AB-12345678','order_type':'订单号','payment_platform':'alipay'}
+        a=self.document(10,parsed=parsed);b=self.document(11,parsed=parsed)
+        batch=self.ready(self.batch())
+        with self.assertRaisesRegex(ValueError,'冲突'):EX.build_ledger(self.s,batch)
+        dedup.resolve(self.s,b.id,'same')
+        EX.build_ledger(self.s,batch)
+        self.assertEqual(a.status,M.ST_USED)
+        self.assertEqual(b.status,M.ST_USED)
+
+    def test_platforms_and_identifier_types_are_distinct(self):
+        for platform,typ in [('alipay','订单号'),('wechat','订单号'),('alipay','商户订单号')]:
+            self.document(10,parsed={'order_no':'12345678','payment_platform':platform,'order_type':typ})
+        self.assertEqual(len(self.batch().items),3)
+
+    def test_unlabeled_orders_and_no_order_are_not_amount_deduped(self):
+        self.document(10);self.document(10)
+        self.assertEqual(len(self.batch().items),2)
+
+    def test_parser_supports_labeled_alphanumeric_orders(self):
+        data=parsers.read_shot([('支付宝',0,.1,.2,.03),('-10.00',0,.2,.2,.03),
+            ('订单号',.1,.5,.2,.03),('AB-12345678',.5,.5,.3,.03)])
+        self.assertEqual(data['order_no'],'AB-12345678')
+        self.assertEqual(data['payment_platform'],'alipay')
+        self.assertEqual(data['order_type'],'订单号')
+
+    def test_ingest_retains_duplicate_raw_files(self):
+        def parse(doc):
+            doc.amount=10;doc.occurred_at=self.now;doc.status=M.ST_PARSED
+            doc.parsed={'order_no':'12345678','order_type':'订单号','payment_platform':'wechat'}
+        with patch('app.services.ingest.parse_document',side_effect=parse):
+            first,new=ingest.ingest_bytes(self.s,b'raw-one','one.png')
+            second,new2=ingest.ingest_bytes(self.s,b'raw-two','two.png')
+        self.assertTrue(new);self.assertFalse(new2)
+        self.assertEqual(first.id,second.id)
+        self.assertEqual(self.s.query(M.Document).count(),2)
+        self.assertEqual(self.s.query(M.PaymentDuplicate).count(),1)
+
+    def test_chat_review_decisions_and_admin_page(self):
+        self.document(10);b=self.batch()
+        c=M.Conversation(platform='feishu',chat_id='chat',state=S.CONFIRMING,
+            context={'awaiting':'review'},batch_id=b.id)
+        self.s.add(c);self.s.commit()
+        with patch('app.conversation.handlers._propose') as propose:
+            self.assertTrue(H._review_command(Channel(),self.s,c,SimpleNamespace(text='核对 全部 纳入',chat_id='chat')))
+            propose.assert_called_once()
+        client=TestClient(app);client.cookies.set(auth.COOKIE,auth.make_token('admin'))
+        for path in [f'/admin/batches/{b.id}',f'/admin/documents/{b.items[0].document_id}']:
+            self.assertEqual(client.get(path).status_code,200)
+        response=client.post(f'/admin/batches/{b.id}/review',data={'seq':1,'decision':'defer'},follow_redirects=False)
+        self.assertEqual(response.status_code,302)
+        self.s.expire_all()
+        self.assertEqual(b.items[0].evidence.decision,'defer')
+
+    def test_concurrent_order_uploads_converge(self):
+        def parse(doc):
+            doc.amount=10;doc.occurred_at=self.now;doc.status=M.ST_PARSED
+            doc.parsed={'order_no':'12345678','order_type':'订单号','payment_platform':'wechat'}
+        def upload(i):
+            with DB.SessionLocal() as session:
+                return ingest.ingest_bytes(session,f'raw-{i}'.encode(),f'{i}.png')[0].id
+        with patch('app.services.ingest.parse_document',side_effect=parse):
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                ids=list(pool.map(upload,range(4)))
+        self.assertEqual(len(set(ids)),1)
+        self.assertEqual(self.s.query(M.Document).count(),4)
+        self.assertEqual(len(self.batch().items),1)
+
+    def test_concurrent_identical_file_uploads_converge(self):
+        def parse(doc):
+            doc.amount=10;doc.occurred_at=self.now;doc.status=M.ST_PARSED;doc.parsed={}
+        def upload(i):
+            with DB.SessionLocal() as session:
+                return ingest.ingest_bytes(session,b'identical',f'same.png')[0].id
+        with patch('app.services.ingest.parse_document',side_effect=parse):
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                ids=list(pool.map(upload,range(4)))
+        self.assertEqual(len(set(ids)),1)
+        self.assertEqual(self.s.query(M.Document).count(),1)
+
+    def test_legacy_order_backfill_requires_review_not_double_expense(self):
+        old=self.document(10,parsed={'order_no':'2026070122001234567890'})
+        DB.init_db()
+        new=self.document(10,parsed={'order_no':'2026070122001234567890','order_type':'订单号','payment_platform':'alipay'})
+        batch=self.ready(self.batch())
+        self.assertEqual(len(batch.items),1)
+        self.assertTrue(self.s.get(M.PaymentDuplicate,new.id).conflict)
+        with self.assertRaisesRegex(ValueError,'冲突'):EX.build_ledger(self.s,batch)
+        dedup.resolve(self.s,new.id,'same')
+        EX.build_ledger(self.s,batch)
+        self.assertEqual(batch.items[0].document_id,old.id)
+
+    def test_explicit_distinct_order_remains_two_expenses(self):
+        parsed={'order_no':'12345678','order_type':'订单号','payment_platform':'wechat'}
+        self.document(10,parsed=parsed);other=self.document(11,parsed=parsed)
+        dedup.sync(self.s);self.s.commit()
+        dedup.resolve(self.s,other.id,'distinct')
+        self.assertEqual(len(self.batch().items),2)
+
+    def test_exclude_persists_and_defer_returns_next_time(self):
+        self.document(10);self.document(20,self.now+timedelta(hours=1))
+        b=self.batch()
+        RV.decide(self.s,b,[1],'exclude');RV.decide(self.s,b,[2],'defer');self.s.commit()
+        later=self.batch()
+        self.assertEqual([int(it.amount) for it in later.items],[20])
+        RV.decide(self.s,b,[1],'include');self.s.commit()
+        self.assertEqual(len(self.batch().items),2)
+
+    def test_later_screenshot_of_reimbursed_itinerary_is_blocked(self):
+        self.trips(1);first=self.ready(self.batch());EX.build_ledger(self.s,first)
+        self.document(10)
+        later=self.ready(self.batch())
+        self.assertEqual(len(later.items),1)
+        with self.assertRaisesRegex(ValueError,'已报销'):EX.build_ledger(self.s,later)
+
+    def test_old_draft_gains_missing_trips_preserving_details(self):
+        pay=self.document(10);self.trips(2)
+        b=M.Batch(period_start=self.now,period_end=self.now+timedelta(days=1),status=M.B_DRAFT)
+        b.items=[M.ExpenseItem(seq=1,document_id=pay.id,amount=10,occurred_at=self.now,detail='旧明细',category='交通费')]
+        self.s.add(b);self.s.commit()
+        B.ensure_review(self.s,b)
+        self.assertEqual(len(b.items),2)
+        self.assertEqual(b.items[0].detail,'旧明细')
+        self.assertEqual(len(RV.pending(b)),1)
+        B.ensure_review(self.s,b)
+        self.assertEqual(len(b.items),2)
+
+    def test_api_exposes_cross_check_and_persists_decisions(self):
+        self.document(10);self.trips(2)
+        client=TestClient(app);client.headers['Authorization']='Bearer regression-api-token'
+        body={'start':'2026-07-01T00:00:00+08:00','end':'2026-07-04T23:59:59+08:00'}
+        result=client.post('/batches',json=body)
+        self.assertEqual(result.status_code,200,result.text)
+        data=result.json();bid=data['batch_id']
+        self.assertEqual(len(data['unmatched_trips']),1)
+        self.assertEqual(len(data['candidates']),2)
+        result=client.patch(f'/batches/{bid}/items',json=[{'seq':2,'decision':'defer'}])
+        self.assertEqual(result.status_code,200,result.text)
+        result=client.get(f'/batches/{bid}')
+        self.assertEqual(result.json()['items'][1]['review']['decision'],'defer')
+        invalid=client.post('/batches/preview',json={'start':body['end'],'end':body['start']})
+        self.assertEqual(invalid.status_code,422)
+
+    def test_finished_batch_and_payment_are_immutable_via_api(self):
+        doc=self.document(10);b=self.ready(self.batch());EX.build_ledger(self.s,b)
+        client=TestClient(app);client.headers['Authorization']='Bearer regression-api-token'
+        self.assertEqual(client.patch(f'/batches/{b.id}/items',json=[{'seq':1,'detail':'改掉'}]).status_code,409)
+        self.assertEqual(client.patch(f'/batches/{b.id}/people',json={'requester':'改掉'}).status_code,409)
+        self.assertEqual(client.patch(f'/documents/{doc.id}',json={'amount':99}).status_code,409)
+
+    def test_partial_aggregate_invoice_can_finish_deferred_trips_later(self):
+        for i in range(2):self.document(10,self.now+timedelta(hours=i))
+        self.trips(3)
+        invoice=self.document(30,kind=M.KIND_INVOICE)
+        first=self.batch()
+        for it in RV.pending(first):RV.decide(self.s,first,[it.seq],'defer')
+        for it in RV.selected(first):it.detail='交通';it.category='交通费'
+        first.requester=first.handler='测试';self.s.commit()
+        EX.build_ledger(self.s,first)
+        self.assertEqual(invoice.status,M.ST_PARSED)
+        self.assertEqual(self.s.get(M.InvoiceBalance,invoice.id).used,20)
+        later=self.ready(self.batch())
+        self.assertEqual(len(later.items),1)
+        self.assertEqual(later.items[0].invoice_document_id,invoice.id)
+        EX.build_ledger(self.s,later)
+        self.assertEqual(self.s.get(M.InvoiceBalance,invoice.id,populate_existing=True).used,30)
+        self.assertEqual(invoice.status,M.ST_USED)
+
+    def test_invoice_capacity_blocks_overuse_across_batches(self):
+        self.document(10)
+        invoice=self.document(10,kind=M.KIND_INVOICE)
+        first=self.ready(self.batch());EX.build_ledger(self.s,first)
+        self.document(10,self.now+timedelta(hours=2))
+        later=self.ready(self.batch())
+        later.items[0].invoice_document_id=invoice.id
+        later.items[0].invoice_amount=10
+        self.s.commit()
+        with self.assertRaisesRegex(ValueError,'额度'):EX.build_ledger(self.s,later)
+        self.assertEqual(self.s.get(M.InvoiceBalance,invoice.id,populate_existing=True).used,10)
+
+    def test_deferred_payment_can_be_reimbursed_after_first_batch_done(self):
+        self.document(10);self.document(20,self.now+timedelta(hours=1))
+        first=self.ready(self.batch())
+        RV.decide(self.s,first,[2],'defer');self.s.commit()
+        EX.build_ledger(self.s,first)
+        later=self.ready(self.batch())
+        self.assertEqual([int(it.amount) for it in later.items],[20])
+        EX.build_ledger(self.s,later)
+        self.assertEqual(later.status,M.B_DONE)
+
+    def test_invalid_money_patch_is_rejected(self):
+        doc=self.document(10)
+        client=TestClient(app);client.headers['Authorization']='Bearer regression-api-token'
+        self.assertEqual(client.patch(f'/documents/{doc.id}',json={'amount':-1}).status_code,422)
+        client.cookies.set(auth.COOKIE,auth.make_token('admin'))
+        self.assertEqual(client.post(f'/admin/documents/{doc.id}',data={'amount':'not-money'}).status_code,400)
+        self.assertEqual(client.post(f'/admin/documents/{doc.id}',data={'amount':'Infinity'}).status_code,400)
+        self.s.refresh(doc);self.assertEqual(doc.amount,10)
+
+    def test_pair_and_decision_survive_reopening_session(self):
+        self.document(10);self.document(10);self.trips(1)
+        b=self.batch();pay=b.items[0];trip=next(it for it in b.items if not it.document_id)
+        RV.pair(self.s,b,pay.seq,trip.seq)
+        RV.decide(self.s,b,[b.items[1].seq],'defer');self.s.commit()
+        with DB.SessionLocal() as another:
+            reopened=another.get(M.Batch,b.id)
+            self.assertEqual(len(RV.selected(reopened)),1)
+            self.assertEqual(reopened.items[0].evidence.facts['amount_source'],'payment')
+            self.assertEqual(reopened.items[0].evidence.itinerary_document_id,trip.evidence.itinerary_document_id)
+
+    def test_incomplete_itinerary_row_is_listed_and_manually_correctable(self):
+        self.document(None,kind=M.KIND_ITINERARY,parsed={'rows':[{'n':1,'time':'unknown','amt':None,'route':'A → B'}],'total':None})
+        b=self.ready(self.batch())
+        self.assertEqual(len(b.items),1)
+        self.assertEqual(b.items[0].evidence.kind,'unparsed')
+        with self.assertRaisesRegex(ValueError,'金额|时间'):EX.build_ledger(self.s,b)
+        RV.correct_trip(self.s,b,1,10,self.now);self.s.commit()
+        result=EX.build_ledger(self.s,b)
+        self.assertIn('缺支付截图',result[2])
+        self.assertIn('支付截图    材料/      0 张',result[2])
+        self.assertTrue(b.items[0].evidence.facts['corrected_by_user'])
+
+    def test_ambiguous_bulk_include_requires_pairing_first(self):
+        self.document(10);self.document(10);self.trips(1)
+        b=self.batch()
+        with self.assertRaisesRegex(ValueError,'配对'):
+            RV.decide(self.s,b,[it.seq for it in b.items],'include')
+        self.assertEqual(len(RV.pending(b)),3)
+
+    def test_timezone_aware_trip_correction_uses_configured_local_time(self):
+        self.trips(1);b=self.batch()
+        client=TestClient(app);client.headers['Authorization']='Bearer regression-api-token'
+        response=client.patch(f'/batches/{b.id}/items',json=[{'seq':1,'amount':12,'occurred_at':'2026-07-01T01:05:00Z'}])
+        self.assertEqual(response.status_code,200,response.text)
+        self.s.expire_all()
+        self.assertEqual(b.items[0].occurred_at,self.now+timedelta(minutes=5))
+
+    def test_startup_and_health_with_new_tables(self):
+        with patch('app.im.runner.start_all'),patch('app.pipeline.ocr.engine.available',return_value='manual'),patch('app.pipeline.ocr.engine.describe',return_value='test'):
+            with TestClient(app) as client:
+                self.assertEqual(client.get('/health').status_code,200)
+                self.assertEqual(client.get('/documents').status_code,401)
+                client.cookies.set(auth.COOKIE,auth.make_token('admin'))
+                for path in ['/admin','/admin/documents','/admin/batches','/admin/templates','/admin/settings']:
+                    self.assertEqual(client.get(path).status_code,200)
+
+    def test_late_screenshot_complements_existing_trip_candidate(self):
+        self.trips(1);b=self.batch()
+        self.assertIsNone(b.items[0].document_id)
+        b.items[0].detail='已填写用途';b.items[0].category='交通费';self.s.commit()
+        doc=self.document(10)
+        B.refresh_review(self.s,b)
+        self.assertEqual(len(b.items),1)
+        self.assertEqual(b.items[0].seq,1)
+        self.assertEqual(b.items[0].document_id,doc.id)
+        self.assertEqual(b.items[0].document.id,doc.id)
+        self.assertEqual(b.items[0].detail,'已填写用途')
+        self.assertEqual(b.items[0].evidence.kind,'matched')
+        self.assertFalse(RV.pending(b))
+        b.requester=b.handler='测试';self.s.commit()
+        EX.build_datasheet(self.s,b)
+        self.assertEqual(EX._rows(b)[0]['_doc'].id,doc.id)
+
+    def test_refresh_preserves_deferred_decision(self):
+        self.trips(1);b=self.batch()
+        RV.decide(self.s,b,[1],'defer');self.s.commit()
+        self.document(10)
+        B.refresh_review(self.s,b)
+        self.assertEqual(len(b.items),1)
+        self.assertEqual(b.items[0].evidence.decision,'defer')
+        self.assertEqual(len(RV.selected(b)),0)
+
+    def test_export_and_material_rows_use_same_chronological_order(self):
+        self.document(10);self.trips(2);b=self.batch()
+        trip=next(it for it in b.items if not it.document_id)
+        RV.correct_trip(self.s,b,trip.seq,7,self.now-timedelta(minutes=10))
+        self.ready(b)
+        rows=EX._rows(b)
+        self.assertEqual([r['amount'] for r in rows],[7,10])
+        text=EX.build_ledger(self.s,b)[2]
+        self.assertIn('第 2 行的支付凭证',text)
+        self.assertIn(f'候选 {trip.seq}：纳入，导出第 1 行',text)
+
+    def test_dependency_declarations_check(self):
+        from scripts.check_deps import ALIAS, third_party_imports
+        requirements=Path('requirements.txt').read_text().lower()
+        self.assertEqual([m for m in third_party_imports() if ALIAS.get(m,m).lower() not in requirements],[])
+
+
+if __name__=='__main__':unittest.main()

@@ -34,6 +34,8 @@ def match(payments, invoices, window_days=None):
         total = _amt(v)
         if total is None:
             continue
+        if v.get("available_amount", total) < total:
+            continue  # 部分使用过的汇总票仅按行程明细分摊，不能再整票配对。
         cands = [p for p in pays
                  if p["id"] not in used and _amt(p) is not None
                  and abs(_amt(p) - total) < TOL]
@@ -130,25 +132,34 @@ def match_by_document(payments, trips, window_min=30):
     故取"支付时间不晚于单据时间、且相差在窗口内"的最近一笔。
     返回 {payment_id: trip}。
     """
-    used, out = set(), {}
+    candidates = []
     for t in trips:
         tt = t.get("time_dt") or t.get("occurred_at")
-        if not tt:
+        if not tt or t.get("amt") is None:
             continue
         cands = []
         for p in payments:
             pt = p.get("occurred_at")
-            if p["id"] in used or not pt:
+            if p.get("invoice_id") or not pt or _amt(p) is None:
+                continue
+            if p.get("kind") in ("ambiguous", "suspected_duplicate", "already_used", "unparsed"):
+                continue
+            if p.get("trip") and t.get("trip_key") and p["trip"]["trip_key"] != t["trip_key"]:
                 continue
             gap = (tt - pt).total_seconds() / 60
-            if 0 <= gap <= window_min:
-                cands.append((gap, p))
+            if abs(gap) <= window_min and _amt(p) + TOL >= float(t["amt"]):
+                cands.append(p)
         if not cands:
             continue
-        cands.sort(key=lambda x: x[0])
-        hit = cands[0][1]
-        used.add(hit["id"])
-        out[hit["id"]] = t
+        exact = [p for p in cands if abs(_amt(p) - float(t["amt"])) < TOL]
+        candidates.append((t, exact or cands))
+    out = {}
+    for t, cands in candidates:
+        if len(cands) != 1:
+            continue
+        hit = cands[0]
+        if sum(any(p["id"] == hit["id"] for p in cs) for _, cs in candidates) == 1:
+            out[hit["id"]] = t
     return out
 
 
@@ -164,6 +175,8 @@ def allocate_invoice(payments, invoice, shares):
         amt = shares.get(p["id"])
         if amt is None:
             continue
+        if p.get("invoice_id") not in (None, invoice["id"]):
+            raise ValueError(f"支付 {p['id']} 已关联其他发票，不能覆盖")
         p["invoice_id"] = invoice["id"]
         p["invoice_amount"] = round(float(amt), 2)
         total += float(amt)
@@ -187,20 +200,25 @@ def plan_allocation(payments, unmatched_invoices, itineraries):
     """
     plans, gaps = [], []
     used_docs = set()
+    used_payments = {p["id"] for p in payments if p.get("invoice_id")}
     for inv in unmatched_invoices:
         total = _amt(inv)
-        src = next((it for it in itineraries
+        sources = [it for it in itineraries
                     if it["doc_id"] not in used_docs and total is not None
-                    and abs(it["total"] - total) < TOL), None)
-        if not src:
+                    and it.get("total") is not None
+                    and abs(it["total"] - total) < TOL]
+        if len(sources) != 1:
             gaps.append({
                 "type": GAP_NEEDS_ALLOCATION, "invoice": inv,
                 "message": f"发票 {inv.get('filename')} {total} 元疑为汇总开票，"
                            f"未找到金额吻合的辅助单据，需要指定它覆盖哪几笔支付",
             })
             continue
+        src = sources[0]
         used_docs.add(src["doc_id"])
-        hit = match_by_document(payments, src["rows"])
+        hit = match_by_document([p for p in payments if p["id"] not in used_payments],
+                                src["rows"])
+        used_payments.update(hit)
         shares = {pid: t["amt"] for pid, t in hit.items()}
         plans.append({"invoice": inv, "source_doc_id": src["doc_id"],
                       "shares": shares, "matched": len(shares),

@@ -214,9 +214,18 @@ def read_shot(items):
                if 0.15 < y < 0.25 and len(t.strip()) >= 2]
         merchant = sorted(top)[0][1] if top else ""
     pay = _pair_by_row(items, LABELS["pay_method"])
-    order = _pair_by_row(items, LABELS["order_no"])
-    if not ORDER_RE.match(order or ""):
+    from ..services.dedup import normalize_order
+    order, order_type = "", ""
+    for label in LABELS["order_no"]:
+        value = normalize_order(_pair_by_row(items, (label,)))
+        if value:
+            order, order_type = value, label
+            break
+    if not order:
         order = next((l.strip() for l in lines if ORDER_RE.match(l.strip())), "")
+        order_type = "unlabeled"
+    platform = ("alipay" if "支付宝" in text else
+                "wechat" if ("微信" in text or "财付通" in text) else "unknown")
 
     warn = []
     if amount is None:
@@ -226,7 +235,8 @@ def read_shot(items):
     if not merchant:
         warn.append("未识别到商户")
     return {"time": when, "amount": amount, "merchant": merchant,
-            "pay_method": pay, "order_no": order, "warnings": warn}
+            "pay_method": pay, "order_no": order, "order_type": order_type,
+            "payment_platform": platform, "warnings": warn}
 
 
 def to_dt(s):
