@@ -38,7 +38,8 @@ _STATUS = dict(STATUSES)
 _TAGCLS = {M.ST_PARSED: "ok", M.ST_NEEDS_REVIEW: "warn",
            M.ST_USED: "mute", M.ST_EXCLUDED: "bad", M.ST_RECEIVED: "mute"}
 _BATCH = {M.B_DRAFT: ("mute", "草稿"), M.B_CONFIRMING: ("warn", "确认中"),
-          M.B_READY: ("warn", "待出表"), M.B_DONE: ("ok", "已完成")}
+          M.B_READY: ("warn", "待出表"), M.B_DONE: ("ok", "已完成"),
+          M.B_VOID: ("mute", "已作废")}
 
 
 def _tag(cls, text):
@@ -75,6 +76,7 @@ tpl.env.globals.update(
     batch_tag=lambda s: _tag(*_BATCH.get(s, ("mute", s))),
     voucher_tag=lambda v: _tag({"发票": "ok", "发票+替票": "warn",
                                 "替票": "bad"}.get(v, "mute"), v or "—"),
+    batch_editable=lambda status: status in M.B_EDITABLE,
 )
 
 
@@ -317,8 +319,10 @@ async def batch_people(request: Request, batch_id: int):
     with SessionLocal() as s:
         b = s.get(M.Batch, batch_id)
         if b:
-            if b.status == M.B_DONE:
-                return PlainTextResponse("已完成批次不能修改", status_code=409)
+            try:
+                RV.ensure_editable(b, session=s)
+            except ValueError as exc:
+                return PlainTextResponse(str(exc), status_code=409)
             b.requester = (form.get("requester") or "").strip() or None
             b.handler = (form.get("handler") or "").strip() or None
             b.company = (form.get("company") or "").strip() or None
@@ -334,8 +338,10 @@ async def batch_items(request: Request, batch_id: int):
     with SessionLocal() as s:
         b = s.get(M.Batch, batch_id)
         if b:
-            if b.status == M.B_DONE:
-                return PlainTextResponse("已完成批次不能修改", status_code=409)
+            try:
+                RV.ensure_editable(b, session=s)
+            except ValueError as exc:
+                return PlainTextResponse(str(exc), status_code=409)
             for it in b.items:
                 d = form.get(f"detail_{it.seq}")
                 c = form.get(f"category_{it.seq}")
@@ -367,6 +373,23 @@ async def batch_review(request: Request, batch_id: int):
         except (ValueError, TypeError) as exc:
             return RedirectResponse(f"/admin/batches/{batch_id}?msg={quote(str(exc))}", status_code=302)
     return RedirectResponse(f"/admin/batches/{batch_id}?saved=1", status_code=302)
+
+
+@router.post("/batches/{batch_id}/void")
+def batch_void(request: Request, batch_id: int):
+    if not _guard(request):
+        return auth.redirect_login()
+    from ..services.batch_lifecycle import void_batch
+    with SessionLocal() as s:
+        b = s.get(M.Batch, batch_id)
+        if not b:
+            return PlainTextResponse("批次不存在", status_code=404)
+        try:
+            void_batch(s, b)
+        except ValueError as exc:
+            return PlainTextResponse(str(exc), status_code=409)
+    return RedirectResponse(f"/admin/batches/{batch_id}?msg=" + quote(
+        "草稿已作废，记录和原件保留，材料可以重新整理。"), status_code=302)
 
 
 @router.post("/batches/{batch_id}/refresh")

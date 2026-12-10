@@ -25,13 +25,20 @@ def pending(batch):
     return [it for it in batch.items if it.evidence and it.evidence.decision == "pending"]
 
 
-def ensure_editable(batch):
+def ensure_editable(batch, *, session=None):
+    if session is not None:
+        from .batch_lifecycle import lock_batch
+        lock_batch(session, batch)
+    if batch.status == M.B_VOID:
+        raise ValueError("该草稿已作废，不能修改或出表，请重新整理材料")
     if batch.status == M.B_DONE:
         raise ValueError("该批次已出表，不能再修改已报销的条目")
+    if batch.status not in M.B_EDITABLE:
+        raise ValueError("当前批次状态不允许修改或出表")
 
 
 def decide(session, batch, seqs, decision):
-    ensure_editable(batch)
+    ensure_editable(batch, session=session)
     if decision not in DECISIONS:
         raise ValueError("决定必须为 include、exclude 或 defer")
     wanted = set(seqs)
@@ -65,7 +72,7 @@ def decide(session, batch, seqs, decision):
 
 
 def correct_trip(session, batch, seq, amount, occurred_at):
-    ensure_editable(batch)
+    ensure_editable(batch, session=session)
     item = next((it for it in batch.items if it.seq == seq), None)
     if not item or item.document_id or not item.evidence:
         raise ValueError("支付金额或时间请在原件详情订正；此入口仅供人工订正行程条目")
@@ -86,7 +93,7 @@ def correct_trip(session, batch, seq, amount, occurred_at):
 
 
 def pair(session, batch, payment_seq, trip_seq):
-    ensure_editable(batch)
+    ensure_editable(batch, session=session)
     by_seq = {it.seq: it for it in batch.items}
     pay, trip = by_seq.get(payment_seq), by_seq.get(trip_seq)
     if not pay or not trip or not pay.document_id or trip.document_id or not trip.evidence:
@@ -142,6 +149,8 @@ def resources(session, item):
 
 
 def validate(session, batch, *, people=False):
+    if batch.status == M.B_VOID:
+        return ["该草稿已作废，不能出表，请重新整理材料"]
     dedup.sync(session)
     if batch.status != M.B_DONE:
         refresh_sources(session, batch)

@@ -15,7 +15,9 @@
   <td class="dim">{{ b.requester or '—' }}</td>
   <td class="dim">{{ (b.company or '—')[:16] }}</td>
   <td>{% if b.ledger_path %}<span class="tag ok">已出表</span>{% else %}<span class="tag mute">未出表</span>{% endif %}</td>
-  <td><a href="/admin/batches/{{ b.id }}">明细</a></td>
+  <td><a href="/admin/batches/{{ b.id }}">明细</a>
+  {% if batch_editable(b.status) %}<form method="post" action="/admin/batches/{{ b.id }}/void" style="display:inline"
+    onsubmit="return confirm('确认作废这份草稿？记录和原件保留，材料可重新整理。')"><button type="submit">作废草稿</button></form>{% endif %}</td>
 </tr>{% endfor %}
 {% if not batches %}<tr><td colspan="9" class="empty">还没有批次</td></tr>{% endif %}
 </tbody></table></div>

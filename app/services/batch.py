@@ -217,7 +217,11 @@ def create_batch(session, start, end, owner=None, title=None, platform="feishu")
 
 def ensure_review(session, batch):
     """旧草稿首次打开时补建双向核对，保留已填写明细与原候选序号。"""
-    if batch.status == M.B_DONE or not any(it.evidence is None for it in batch.items):
+    if batch.status not in M.B_EDITABLE or not any(it.evidence is None for it in batch.items):
+        return
+    from .batch_lifecycle import lock_batch
+    lock_batch(session, batch)
+    if batch.status not in M.B_EDITABLE:
         return
     if batch.period_start is None or batch.period_end is None:
         for it in batch.items:
@@ -263,7 +267,7 @@ def ensure_review(session, batch):
 def refresh_review(session, batch):
     """补传材料后刷新未完成批次，保留候选序号、明细及人工决定。"""
     from .review import ensure_editable
-    ensure_editable(batch)
+    ensure_editable(batch, session=session)
     if batch.period_start is None or batch.period_end is None:
         return
     rec = reconcile(session, batch.period_start, batch.period_end)

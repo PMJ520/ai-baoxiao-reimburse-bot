@@ -78,7 +78,10 @@ def handle(channel, msg):
         if conv.batch_id:
             existing_batch = session.get(M.Batch, conv.batch_id)
             if existing_batch:
-                B.ensure_review(session, existing_batch)
+                if existing_batch.status == M.B_VOID:
+                    S.reset(session, conv)
+                else:
+                    B.ensure_review(session, existing_batch)
 
         # 飞书没有让机器人标记已读的接口，用表情回应代替回执。
         # 文件要下载加识别、耗时数秒，先打"处理中"再换结果；
@@ -158,7 +161,7 @@ def _on_files(channel, session, conv, msg):
         channel.send_text(msg.chat_id, head + "\n" + "\n".join(lines))
     if added and conv.batch_id:
         batch = session.get(M.Batch, conv.batch_id)
-        if batch and batch.status != M.B_DONE:
+        if batch and batch.status in M.B_EDITABLE:
             B.refresh_review(session, batch)
             S.transition(session, conv, S.CONFIRMING, awaiting="review")
             channel.send_text(msg.chat_id, "当前批次已按新材料更新，之前的明细与决定已保留。回复「核对」查看候选，或回「确认」继续。")
@@ -284,8 +287,13 @@ def _on_text(channel, session, conv, msg):
     if c == S.CMD_HELP:
         return channel.send_post(msg.chat_id, "费用报销助手", HELP)
     if c == S.CMD_CANCEL:
-        S.reset(session, conv)
-        return channel.send_text(msg.chat_id, "已取消，材料都还在，随时可以重新整理。")
+        try:
+            batch = S.cancel(session, conv)
+        except ValueError as exc:
+            return channel.send_text(msg.chat_id, str(exc))
+        return channel.send_text(msg.chat_id,
+            f"草稿 #{batch.id} 已作废，记录和原件保留，材料可以重新整理。" if batch else
+            "已结束当前整理会话，没有待作废草稿。原件和已完成台账均保留。")
     if c == S.CMD_STATUS:
         return _status(channel, session, conv, msg)
     if c == S.CMD_ORGANIZE:
@@ -293,11 +301,12 @@ def _on_text(channel, session, conv, msg):
         if conv.state != S.IDLE and conv.batch_id:
             S.transition(session, conv, conv.state, pending_period=[
                 d.isoformat() for d in (cmd.get("period") or [])] or None,
+                switch_awaiting=(conv.context or {}).get("awaiting"),
                 awaiting="switch_batch")
             return channel.send_text(
                 msg.chat_id,
                 "当前还有一批没走完。要放弃它、改整理新的时间范围吗？"
-                "回「放弃」继续，回「取消」什么都不动。")
+                "回「放弃」作废旧草稿并整理新的，回「继续当前批次」保留旧草稿。")
         return _organize(channel, session, conv, msg, cmd.get("period"))
     if c == S.CMD_CONFIRM:
         # 数据表已核对、或正在确认抬头，这时的"确认"都是指继续出台账
@@ -435,13 +444,17 @@ def _continue_flow(channel, session, conv, msg):
         return channel.send_text(msg.chat_id, "没看懂时间范围，给个起止日期？")
 
     if awaiting == "switch_batch":
-        if re.search(r"(放弃|是|好|确定|继续)", msg.text or ""):
+        if re.fullmatch(r"放弃(?:当前(?:草稿|批次))?", (msg.text or "").strip()):
             per = (conv.context or {}).get("pending_period")
             period = [datetime.fromisoformat(x) for x in per] if per else None
-            S.reset(session, conv)
+            try:
+                S.cancel(session, conv)
+            except ValueError as exc:
+                return channel.send_text(msg.chat_id, str(exc))
             return _organize(channel, session, conv, msg, period)
-        S.transition(session, conv, conv.state, awaiting=None,
-                     pending_period=None)
+        S.transition(session, conv, conv.state,
+                     awaiting=(conv.context or {}).get("switch_awaiting"),
+                     pending_period=None, switch_awaiting=None)
         return channel.send_text(msg.chat_id, "那就继续当前这批。")
 
     if awaiting == "people":
@@ -541,8 +554,14 @@ def _amend(channel, session, conv, msg):
 
     # 用户只是表示"可以了、继续"：在数据表阶段就直接出台账。
     # 关键词认不出错别字，这一层由模型兜住
+    try:
+        RV.ensure_editable(b, session=session)
+    except ValueError as exc:
+        return channel.send_text(msg.chat_id, str(exc))
     if data.get("proceed") and not any(
             data.get(k) for k in ("updates", "keep_only", "defer")):
+        # 出表服务会重新锁定批次并验证状态，先释放当前核对事务。
+        session.commit()
         if conv.state == S.SHEET_REVIEW:
             return _make_ledger(channel, session, conv, msg)
         return _confirm(channel, session, conv, msg)
@@ -605,6 +624,11 @@ def _propose(channel, session, conv, msg, batch):
     """
     from ..services.enrich import pending_fields, propose
 
+    try:
+        RV.ensure_editable(batch)
+    except ValueError as exc:
+        return channel.send_text(msg.chat_id, str(exc))
+
     if RV.pending(batch):
         return _review_notice(channel, session, conv, msg, batch)
 
@@ -629,6 +653,10 @@ def _propose(channel, session, conv, msg, batch):
         d.update(trips.get(it.seq) or {})
         payload.append(d)
     props = propose(payload)
+    try:
+        RV.ensure_editable(batch, session=session)
+    except ValueError as exc:
+        return channel.send_text(msg.chat_id, str(exc))
     if not props:
         S.transition(session, conv, S.CONFIRMING, awaiting="manual_detail")
         return channel.send_text(
@@ -801,6 +829,10 @@ def _make_ledger(channel, session, conv, msg):
         return channel.send_text(msg.chat_id, "当前没有待出台账的批次。")
 
     # 抬头是台账的列，到这一步才需要
+    try:
+        RV.ensure_editable(b, session=session)
+    except ValueError as exc:
+        return channel.send_text(msg.chat_id, str(exc))
     RV.refresh_sources(session, b)
     miss = EX2.missing_fields(b)
     if miss:
@@ -808,6 +840,7 @@ def _make_ledger(channel, session, conv, msg):
             return _ask_people(channel, session, conv, msg, b)
         return channel.send_text(msg.chat_id, "还差：" + "；".join(miss))
 
+    session.commit()
     if not b.datasheet_path:
         channel.send_text(msg.chat_id, "材料或内容已有变化，请先核对最新明细表。")
         return _export(channel, session, conv, msg)

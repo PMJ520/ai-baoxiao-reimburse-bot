@@ -55,6 +55,16 @@ def reset(session, conv):
     return conv
 
 
+def cancel(session, conv):
+    """用户取消时同步作废当前草稿；正常流程完成仍只调用 reset。"""
+    from ..services.batch_lifecycle import void_batch
+    batch = session.get(M.Batch, conv.batch_id) if conv.batch_id else None
+    if batch and batch.status != M.B_DONE:
+        return void_batch(session, batch)
+    reset(session, conv)
+    return None
+
+
 # ---------- 指令解析 ----------
 # 只认少数明确的关键词，避免把用户的闲聊误判成指令。
 CMD_ORGANIZE = "organize"
@@ -84,7 +94,7 @@ def parse_command(text, now=None, in_flow=False):
     t = (text or "").strip()
     if not t:
         return None
-    if re.search(r"(取消|算了|重来)", t):
+    if re.fullmatch(r"(?:(?:取消|作废)(?:当前|这次|本次)?的?(?:草稿|批次|整理|报销)?|算了|重来)[。！!]?", t):
         return {"cmd": CMD_CANCEL}
     if re.search(r"(帮助|怎么用|help)", t, re.I):
         return {"cmd": CMD_HELP}

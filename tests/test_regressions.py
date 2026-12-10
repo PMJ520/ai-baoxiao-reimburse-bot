@@ -93,6 +93,7 @@ class RegressionTests(unittest.TestCase):
         paths = EX.build_ledger(self.s, first)
         self.assertEqual(first.status, M.B_DONE)
         self.assertEqual(paths, EX.build_ledger(self.s, first))
+        self.assertFalse(self.s.in_transaction())
         with self.assertRaisesRegex(ValueError, '报销|使用'):
             EX.build_ledger(self.s, second)
         self.assertEqual(second.status, M.B_DRAFT)
@@ -517,6 +518,225 @@ class RegressionTests(unittest.TestCase):
         text=EX.build_ledger(self.s,b)[2]
         self.assertIn('第 2 行的支付凭证',text)
         self.assertIn(f'候选 {trip.seq}：纳入，导出第 1 行',text)
+
+    def conversation(self, batch, state=S.CONFIRMING, chat_id='void-chat'):
+        conv=M.Conversation(platform='feishu',chat_id=chat_id,user_id='alice',
+            state=state,context={'awaiting':'review','history':[{'role':'user','text':'整理'}]},batch_id=batch.id)
+        self.s.add(conv);self.s.commit()
+        return conv
+
+    def chat_message(self, text, chat_id='void-chat', message_id='void-message'):
+        return SimpleNamespace(text=text,chat_id=chat_id,user_id='alice',message_id=message_id,
+                               has_files=False,is_p2p=True,raw={})
+
+    def test_void_preserves_records_originals_and_restores_materials(self):
+        from app.services.batch_lifecycle import void_batch
+        a=self.document(10);b=self.document(20,self.now+timedelta(hours=1));c=self.document(30,self.now+timedelta(hours=2))
+        original={d.id:(settings.blob_dir/d.rel_path).read_bytes() for d in (a,b,c)}
+        batch=self.ready(self.batch())
+        RV.decide(self.s,batch,[1],'exclude');self.s.commit()
+        other=self.batch()
+        c_item=next(i for i in other.items if i.document_id==c.id)
+        RV.decide(self.s,other,[c_item.seq],'exclude');self.s.commit()
+        conv=self.conversation(batch)
+        old_items=[(i.id,i.seq,i.detail,i.evidence.decision) for i in batch.items]
+        void_batch(self.s,batch)
+        self.assertEqual(batch.status,M.B_VOID)
+        self.assertEqual(old_items,[(i.id,i.seq,i.detail,i.evidence.decision) for i in batch.items])
+        self.assertIsNone(conv.batch_id);self.assertEqual(conv.state,S.IDLE);self.assertEqual(conv.context,{})
+        self.assertEqual([x.batch_id for x in self.s.scalars(select(M.ReviewExclusion))],[other.id])
+        for d in (a,b,c):
+            self.assertEqual((settings.blob_dir/d.rel_path).read_bytes(),original[d.id])
+            self.assertNotEqual(d.status,M.ST_USED)
+        later=self.batch()
+        self.assertEqual({i.document_id for i in later.items},{a.id,b.id})
+        self.assertEqual(self.s.query(M.Batch).count(),3)
+
+    def test_void_accepts_all_unfinished_states_and_is_idempotent(self):
+        from app.services.batch_lifecycle import void_batch
+        self.document(10)
+        for status in M.B_EDITABLE:
+            with self.subTest(status=status):
+                b=self.batch();b.status=status;self.s.commit()
+                ids=[i.id for i in b.items]
+                void_batch(self.s,b);void_batch(self.s,b)
+                self.assertEqual(b.status,M.B_VOID)
+                self.assertEqual([i.id for i in b.items],ids)
+
+    def test_void_rejects_completed_batch_and_keeps_claims(self):
+        from app.services.batch_lifecycle import void_batch
+        doc=self.document(10);b=self.ready(self.batch());EX.build_ledger(self.s,b)
+        claims=[x.key for x in self.s.scalars(select(M.ReimbursementClaim))]
+        with self.assertRaisesRegex(ValueError,'已出表'):void_batch(self.s,b)
+        self.assertEqual(b.status,M.B_DONE)
+        self.assertEqual(doc.status,M.ST_USED)
+        self.assertEqual([x.key for x in self.s.scalars(select(M.ReimbursementClaim))],claims)
+
+    def test_voiding_other_draft_does_not_release_completed_payment(self):
+        from app.services.batch_lifecycle import void_batch
+        doc=self.document(10)
+        first=self.ready(self.batch());second=self.ready(self.batch())
+        EX.build_ledger(self.s,first);void_batch(self.s,second)
+        self.assertEqual(first.status,M.B_DONE);self.assertEqual(second.status,M.B_VOID)
+        self.assertEqual(doc.status,M.ST_USED)
+        self.assertEqual(len(self.batch().items),0)
+
+    def test_chat_cancel_voids_reviewed_draft_and_keeps_datasheet(self):
+        self.document(10);b=self.ready(self.batch());EX.build_datasheet(self.s,b)
+        path=Path(b.datasheet_path);before=path.read_bytes()
+        conv=self.conversation(b,state=S.SHEET_REVIEW)
+        channel=Channel();H.handle(channel,self.chat_message('取消'))
+        self.s.expire_all()
+        self.assertEqual(b.status,M.B_VOID)
+        self.assertEqual(path.read_bytes(),before)
+        self.assertEqual(conv.state,S.IDLE);self.assertIsNone(conv.batch_id)
+        self.assertTrue(any('已作废' in str(msg) for msg in channel.messages))
+        self.assertEqual(len(self.batch().items),1)
+
+    def test_cancel_without_draft_and_after_completion_are_safe(self):
+        self.document(10);b=self.ready(self.batch());EX.build_ledger(self.s,b)
+        conv=self.conversation(b)
+        self.assertIsNone(S.cancel(self.s,conv))
+        self.assertEqual(b.status,M.B_DONE);self.assertIsNone(conv.batch_id)
+        self.assertIsNone(S.cancel(self.s,conv))
+        self.assertEqual(self.s.query(M.Batch).count(),1)
+
+    def test_cancel_command_requires_explicit_intent(self):
+        for text in ('取消','取消当前草稿','作废这次整理','算了','重来'):
+            self.assertEqual(S.command_for(text,S.CONFIRMING)['cmd'],S.CMD_CANCEL)
+        for text in ('不要取消','先别取消','取消第2笔'):
+            command=S.command_for(text,S.CONFIRMING)
+            self.assertTrue(command is None or command['cmd']!=S.CMD_CANCEL)
+
+    def test_void_api_authentication_and_all_mutation_guards(self):
+        doc=self.document(10);b=self.ready(self.batch())
+        client=TestClient(app)
+        self.assertEqual(client.post(f'/batches/{b.id}/void').status_code,401)
+        client.headers['Authorization']='Bearer regression-api-token'
+        self.assertEqual(client.post('/batches/99999/void').status_code,404)
+        self.assertEqual(client.post(f'/batches/{b.id}/void').json()['status'],M.B_VOID)
+        self.assertEqual(client.post(f'/batches/{b.id}/void').status_code,200)
+        self.assertEqual(client.patch(f'/batches/{b.id}/items',json=[{'seq':1,'detail':'changed'}]).status_code,409)
+        self.assertEqual(client.patch(f'/batches/{b.id}/people',json={'requester':'changed'}).status_code,409)
+        self.assertEqual(client.post(f'/batches/{b.id}/propose').status_code,409)
+        self.assertEqual(client.post(f'/batches/{b.id}/refresh').status_code,409)
+        self.assertEqual(client.post(f'/batches/{b.id}/pair',json={'payment_seq':1,'trip_seq':2}).status_code,409)
+        self.assertEqual(client.get(f'/batches/{b.id}').json()['status'],M.B_VOID)
+        self.s.expire_all()
+        self.assertEqual(b.items[0].detail,'出差交通')
+        self.assertEqual(b.requester,'测试')
+        for export in (EX.build_datasheet,EX.build_ledger):
+            with self.assertRaisesRegex(ValueError,'已作废'):export(self.s,b)
+        self.assertEqual(doc.status,M.ST_PARSED)
+
+    def test_admin_void_button_readonly_history_and_guards(self):
+        doc=self.document(10);b=self.ready(self.batch());self.conversation(b)
+        client=TestClient(app)
+        self.assertEqual(client.post(f'/admin/batches/{b.id}/void',follow_redirects=False).status_code,302)
+        self.s.refresh(b);self.assertEqual(b.status,M.B_DRAFT)
+        client.cookies.set(auth.COOKIE,auth.make_token('admin'))
+        self.assertIn(f'action="/admin/batches/{b.id}/void"',client.get('/admin/batches').text)
+        self.assertIn('作废草稿',client.get(f'/admin/batches/{b.id}').text)
+        response=client.post(f'/admin/batches/{b.id}/void',follow_redirects=False)
+        self.assertEqual(response.status_code,302)
+        html=client.get(f'/admin/batches/{b.id}').text
+        self.assertIn('已作废',html);self.assertIn('出差交通',html)
+        for action in ('void','people','items','review','refresh','pair','facts'):
+            self.assertNotIn(f'action="/admin/batches/{b.id}/{action}"',html)
+        self.assertNotIn(f'action="/admin/batches/{b.id}/void"',client.get('/admin/batches').text)
+        self.assertEqual(client.post(f'/admin/batches/{b.id}/people',data={'requester':'changed'}).status_code,409)
+        self.assertEqual(client.post(f'/admin/batches/{b.id}/items',data={'detail_1':'changed'}).status_code,409)
+        self.assertEqual(client.post(f'/admin/batches/{b.id}/refresh').status_code,409)
+        self.assertEqual(client.get(f'/admin/documents/{doc.id}/raw').content,(settings.blob_dir/doc.rel_path).read_bytes())
+
+    def test_stale_session_cannot_edit_or_export_void_batch(self):
+        from app.services.batch_lifecycle import void_batch
+        self.document(10);b=self.ready(self.batch())
+        with DB.SessionLocal() as stale:
+            old=stale.get(M.Batch,b.id)
+            self.assertEqual(old.status,M.B_DRAFT)
+            void_batch(self.s,b)
+            with self.assertRaisesRegex(ValueError,'已作废'):RV.decide(stale,old,[1],'include')
+            stale.rollback()
+            with self.assertRaisesRegex(ValueError,'已作废'):EX.build_ledger(stale,old)
+            with self.assertRaisesRegex(ValueError,'已作废'):EX.build_datasheet(stale,old)
+        self.s.refresh(b);self.assertEqual(b.status,M.B_VOID)
+
+    def test_void_and_export_concurrency_never_resurrects_batch(self):
+        import threading
+        from app.services import batch_lifecycle as lifecycle
+        for independent_locks in (False,True):
+            with self.subTest(independent_locks=independent_locks):
+                self.document(10,self.now+timedelta(hours=int(independent_locks)))
+                b=self.ready(self.batch());bid=b.id
+                barrier=threading.Barrier(2)
+                def execute(action):
+                    with DB.SessionLocal() as session:
+                        batch=session.get(M.Batch,bid);barrier.wait(timeout=5)
+                        try:
+                            if action=='void':lifecycle.void_batch(session,batch)
+                            else:EX.build_ledger(session,batch)
+                            return action
+                        except ValueError:return None
+                lock=lifecycle.LOCK if not independent_locks else threading.RLock()
+                with patch('app.services.batch_lifecycle.LOCK',lock):
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        results=list(pool.map(execute,['void','export']))
+                self.s.expire_all()
+                self.assertEqual(sum(r is not None for r in results),1)
+                if b.status==M.B_VOID:
+                    self.assertIn('void',results)
+                    self.assertFalse(list(self.s.scalars(select(M.ReimbursementClaim).where(M.ReimbursementClaim.batch_id==bid))))
+                else:
+                    self.assertEqual(b.status,M.B_DONE);self.assertIn('export',results)
+
+    def test_switching_batch_preserves_or_explicitly_voids_old_draft(self):
+        self.document(10);b=self.batch();conv=self.conversation(b)
+        channel=Channel();organize=self.chat_message('整理 2026-07-01 至 2026-07-31')
+        H._on_text(channel,self.s,conv,organize)
+        self.assertEqual(conv.context['awaiting'],'switch_batch')
+        H._on_text(channel,self.s,conv,self.chat_message('继续当前批次'))
+        self.assertEqual(conv.batch_id,b.id);self.assertEqual(b.status,M.B_DRAFT)
+        self.assertEqual(conv.context['awaiting'],'review')
+        H._on_text(channel,self.s,conv,organize)
+        with patch('app.conversation.handlers._organize') as next_batch:
+            H._on_text(channel,self.s,conv,self.chat_message('放弃'))
+            next_batch.assert_called_once()
+        self.assertEqual(b.status,M.B_VOID);self.assertIsNone(conv.batch_id)
+
+    def test_model_response_cannot_update_draft_voided_while_waiting(self):
+        from app.services.batch_lifecycle import void_batch
+        self.document(10);b=self.batch()
+        RV.decide(self.s,b,[1],'include');self.s.commit()
+        conv=self.conversation(b)
+        def proposal(*args,**kwargs):
+            with DB.SessionLocal() as another:
+                void_batch(another,another.get(M.Batch,b.id))
+            return {1:{'detail':'late response','category':'交通费','needs':[]}}
+        with patch('app.services.enrich.propose',side_effect=proposal):
+            H._propose(Channel(),self.s,conv,self.chat_message('确认'),b)
+        self.s.expire_all()
+        self.assertEqual(b.status,M.B_VOID);self.assertIsNone(b.items[0].detail)
+        self.assertIsNone(conv.batch_id);self.assertEqual(conv.state,S.IDLE)
+
+    def test_amend_releases_review_transaction_before_export(self):
+        self.document(10);b=self.ready(self.batch());conv=self.conversation(b)
+        observed=[]
+        with patch('app.services.llm.get_client',return_value=SimpleNamespace(complete=lambda *a,**k:'{"proceed":true}')):
+            with patch('app.conversation.handlers._confirm',side_effect=lambda *a:observed.append(self.s.in_transaction())):
+                H._amend(Channel(),self.s,conv,self.chat_message('继续'),)
+        self.assertEqual(observed,[False])
+
+    def test_ledger_flow_releases_review_transaction_before_export(self):
+        self.document(10);b=self.ready(self.batch());EX.build_datasheet(self.s,b)
+        conv=self.conversation(b,state=S.SHEET_REVIEW)
+        observed=[]
+        def build(session,batch):
+            observed.append(session.in_transaction())
+            raise RuntimeError('stop after observing export boundary')
+        with patch('app.services.export.build_ledger',side_effect=build):
+            H._make_ledger(Channel(),self.s,conv,self.chat_message('出台账'))
+        self.assertEqual(observed,[False])
 
     def test_dependency_declarations_check(self):
         from scripts.check_deps import ALIAS, third_party_imports

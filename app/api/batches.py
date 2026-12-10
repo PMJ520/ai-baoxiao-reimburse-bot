@@ -14,6 +14,13 @@ from .deps import Auth, Db
 router = APIRouter(prefix="/batches", tags=["batches"])
 
 
+def _editable(session, batch):
+    try:
+        RV.ensure_editable(batch, session=session)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc))
+
+
 class Period(BaseModel):
     start: datetime
     end: datetime
@@ -111,6 +118,8 @@ def propose(batch_id: int, hint: str = "", session=Db):
     b = session.get(M.Batch, batch_id)
     if not b:
         raise HTTPException(404, "批次不存在")
+    if b.status not in M.B_EDITABLE:
+        raise HTTPException(409, "已完成或已作废批次不能提议明细")
     if RV.pending(b):
         raise HTTPException(409, "请先完成材料核对，再提议费用明细")
     todo = [it for it in RV.selected(b) if not (it.detail and it.category)]
@@ -136,8 +145,7 @@ def patch_items(batch_id: int, body: list[ItemPatch], session=Db):
     b = session.get(M.Batch, batch_id)
     if not b:
         raise HTTPException(404, "批次不存在")
-    if b.status == M.B_DONE:
-        raise HTTPException(409, "已完成批次不能修改")
+    _editable(session, b)
     by_seq = {it.seq: it for it in b.items}
     changed = 0
     for row in body:
@@ -171,8 +179,7 @@ def patch_people(batch_id: int, body: People, session=Db):
     b = session.get(M.Batch, batch_id)
     if not b:
         raise HTTPException(404, "批次不存在")
-    if b.status == M.B_DONE:
-        raise HTTPException(409, "已完成批次不能修改")
+    _editable(session, b)
     for k, v in body.model_dump(exclude_unset=True).items():
         setattr(b, k, v)
     session.commit()
@@ -207,3 +214,16 @@ def refresh_materials(batch_id: int, session=Db):
     except ValueError as exc:
         raise HTTPException(409, str(exc))
     return {"ok": True, "pending": len(RV.pending(b))}
+
+
+@router.post("/{batch_id}/void", dependencies=[Auth])
+def void_batch(batch_id: int, session=Db):
+    from ..services.batch_lifecycle import void_batch as do_void
+    b = session.get(M.Batch, batch_id)
+    if not b:
+        raise HTTPException(404, "批次不存在")
+    try:
+        do_void(session, b)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc))
+    return {"id": b.id, "status": b.status}

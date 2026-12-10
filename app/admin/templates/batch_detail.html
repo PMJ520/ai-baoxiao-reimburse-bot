@@ -3,16 +3,19 @@
 <div class="sub"><a href="/admin/batches">← 返回列表</a></div>
 {% if saved %}<div class="err" style="background:var(--ok-soft);color:var(--ok)">已保存</div>{% endif %}
 {% if msg %}<div class="err">{{ msg }}</div>{% endif %}
+{% if b.status == 'void' %}<div class="panel" style="padding:16px">此草稿已作废，仅供查看。记录和原件保留，材料可以重新整理。</div>
+{% elif batch_editable(b.status) %}<form method="post" action="/admin/batches/{{ b.id }}/void" style="margin-bottom:16px"
+  onsubmit="return confirm('确认作废这份草稿？记录和原件保留，材料可重新整理。')"><button type="submit">作废草稿</button></form>{% endif %}
 <div class="panel"><div class="hd">材料交叉核对</div>
 <p style="padding:12px">请逐笔决定纳入、排除或暂缓。仅有行程时，纳入表示确认以行程单金额报销，支付截图仍记为缺失。候选序号保持不变，导出行号按纳入条目连续编号。</p>
-{% if b.status != 'done' %}<form method="post" action="/admin/batches/{{ b.id }}/refresh" style="padding:12px"><button>补传后重新核对</button></form>{% endif %}
+{% if batch_editable(b.status) %}<form method="post" action="/admin/batches/{{ b.id }}/refresh" style="padding:12px"><button>补传后重新核对</button></form>{% endif %}
 <table><thead><tr><th>候选</th><th>材料情况</th><th>时间</th><th>金额</th><th>来源或行程</th><th>决定</th></tr></thead><tbody>
 {% for it in items %}{% set ev = it.evidence %}<tr>
 <td>{{ it.seq }}</td><td>{{ review_labels.get(ev.kind, ev.kind) if ev else '原有条目' }}
 {% if it.document_id %}<a href="/admin/documents/{{ it.document_id }}">查看支付原件</a>{% endif %}
 {% if ev and ev.itinerary_document_id %}<a href="/admin/documents/{{ ev.itinerary_document_id }}">查看行程单</a>{% endif %}</td>
 <td>{{ it.occurred_at or '待补' }}</td><td>{{ it.amount if it.amount is not none else '待补' }}
-{% if ev and not it.document_id and b.status != 'done' %}
+{% if ev and not it.document_id and batch_editable(b.status) %}
 <details><summary>订正行程信息</summary><form method="post" action="/admin/batches/{{ b.id }}/facts">
 <input type="hidden" name="seq" value="{{ it.seq }}">
 <input name="amount" placeholder="金额" value="{{ it.amount if it.amount is not none else '' }}">
@@ -21,11 +24,11 @@
 <td>{{ (ev.facts.get('route') or ev.facts.get('filename') or '') if ev else '' }}
 {% if ev and ev.facts.get('possible_duplicates') %}疑似重复原件：{{ ev.facts['possible_duplicates'] }}{% endif %}</td>
 <td>{{ decisions.get(ev.decision, ev.decision) if ev else '纳入' }}
-{% if b.status != 'done' %}<form method="post" action="/admin/batches/{{ b.id }}/review">
+{% if batch_editable(b.status) %}<form method="post" action="/admin/batches/{{ b.id }}/review">
 <input type="hidden" name="seq" value="{{ it.seq }}">
 <button name="decision" value="include">纳入</button><button name="decision" value="exclude">排除</button><button name="decision" value="defer">暂缓</button>
 </form>{% endif %}</td></tr>{% endfor %}</tbody></table>
-{% if b.status != 'done' %}<form method="post" action="/admin/batches/{{ b.id }}/pair" style="padding:12px">
+{% if batch_editable(b.status) %}<form method="post" action="/admin/batches/{{ b.id }}/pair" style="padding:12px">
 将支付候选 <input name="payment_seq" type="number" min="1" required style="width:80px"> 与行程候选
 <input name="trip_seq" type="number" min="1" required style="width:80px"> 确认为同一笔 <button>配对</button>
 </form>{% endif %}</div>
@@ -37,14 +40,14 @@
   <div class="stat"><div class="n">{{ batch_tag(b.status)|safe }}</div><div class="k">状态</div></div>
 </div>
 <div class="panel"><div class="hd">台账抬头</div>
-<form method="post" action="/admin/batches/{{ b.id }}/people" style="padding:16px;display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap">
+{% if batch_editable(b.status) %}<form method="post" action="/admin/batches/{{ b.id }}/people" style="padding:16px;display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap">
   <div><label class="hint">需求人</label><br><input name="requester" value="{{ b.requester or '' }}" style="width:130px"></div>
   <div><label class="hint">经办人</label><br><input name="handler" value="{{ b.handler or '' }}" style="width:130px"></div>
   <div><label class="hint">出账主体</label><br><input name="company" value="{{ b.company or '' }}" style="width:260px"></div>
   <button class="primary" type="submit">保存</button>
-</form></div>
-<div class="panel"><div class="hd">条目 <span class="muted">明细与类别可直接改</span></div>
-<form method="post" action="/admin/batches/{{ b.id }}/items">
+</form>{% else %}<div style="padding:16px">需求人：{{ b.requester or '—' }}　经办人：{{ b.handler or '—' }}　出账主体：{{ b.company or '—' }}</div>{% endif %}</div>
+<div class="panel"><div class="hd">条目 <span class="muted">{{ '明细与类别可直接改' if batch_editable(b.status) else '已锁定，仅供查看' }}</span></div>
+{% if batch_editable(b.status) %}<form method="post" action="/admin/batches/{{ b.id }}/items">{% endif %}
 <table><thead><tr>
   <th>序</th><th>消费时间</th><th class="num">实付</th><th class="num">发票额</th>
   <th class="num">差额</th><th>凭证</th><th>费用具体明细</th><th>类别</th>
@@ -57,17 +60,17 @@
   <td class="num">{% set d = (it.amount or 0) - (it.invoice_amount or 0) %}
       {% if d > 0 %}<span style="color:var(--warn)">+{{ '%.2f'|format(d) }}</span>{% else %}—{% endif %}</td>
   <td>{{ voucher_tag(it.voucher_type)|safe }}</td>
-  <td><input name="detail_{{ it.seq }}" value="{{ it.detail or '' }}" style="width:100%"></td>
-  <td><select name="category_{{ it.seq }}">
+  <td>{% if batch_editable(b.status) %}<input name="detail_{{ it.seq }}" value="{{ it.detail or '' }}" style="width:100%">{% else %}{{ it.detail or '—' }}{% endif %}</td>
+  <td>{% if batch_editable(b.status) %}<select name="category_{{ it.seq }}">
       <option value="">—</option>
       {% for c in categories %}<option value="{{c}}" {{ 'selected' if c==it.category }}>{{c}}</option>{% endfor %}
-      </select></td>
+      </select>{% else %}{{ it.category or '—' }}{% endif %}</td>
 </tr>{% endfor %}
 {% if not items %}<tr><td colspan="8" class="empty">该批次没有条目</td></tr>{% endif %}
 </tbody></table>
-{% if items %}<div style="padding:14px 16px;border-top:1px solid var(--line)">
+{% if items and batch_editable(b.status) %}<div style="padding:14px 16px;border-top:1px solid var(--line)">
   <button class="primary" type="submit">保存条目</button>
   <span class="hint" style="margin-left:12px">保存后可在飞书里回「确认」出表</span>
 </div>{% endif %}
-</form></div>
+{% if batch_editable(b.status) %}</form>{% endif %}</div>
 {% endblock %}

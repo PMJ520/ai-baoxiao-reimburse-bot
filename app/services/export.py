@@ -7,7 +7,6 @@
 import logging
 import os
 import shutil
-import threading
 
 from sqlalchemy.exc import IntegrityError
 from datetime import date, datetime
@@ -27,7 +26,7 @@ PH_NAME = L.PH_NAME
 PH_COMPANY = L.PH_COMPANY
 from . import review as RV
 
-_EXPORT_LOCK = threading.RLock()
+from .batch_lifecycle import LOCK as _EXPORT_LOCK, lock_batch
 
 
 def _rows(batch: M.Batch):
@@ -231,7 +230,7 @@ def category_summary(batch):
             "n_sub": st["n_sub"]}
 
 
-def build_datasheet(session, batch: M.Batch):
+def _build_datasheet(session, batch: M.Batch):
     """第一段：只出通用数据表。
 
     它是两层之间的契约，也是给人复核的底稿。台账要等这份核对无误之后
@@ -250,6 +249,17 @@ def build_datasheet(session, batch: M.Batch):
     batch.datasheet_path = str(sheet)
     session.commit()
     return str(sheet)
+
+
+def build_datasheet(session, batch: M.Batch):
+    with _EXPORT_LOCK:
+        try:
+            lock_batch(session, batch)
+            RV.ensure_editable(batch)
+            return _build_datasheet(session, batch)
+        except Exception:
+            session.rollback()
+            raise
 
 
 def _build_ledger(session, batch: M.Batch, out_name="费用报销台账.xlsx"):
@@ -293,9 +303,13 @@ def build_ledger(session, batch: M.Batch, out_name="费用报销台账.xlsx"):
         try:
             session.flush()
             session.expire_all()
+            lock_batch(session, batch)
             if batch.status == M.B_DONE and batch.ledger_path and batch.manifest_path:
                 if Path(batch.ledger_path).is_file() and Path(batch.manifest_path).is_file():
-                    return batch.ledger_path, batch.manifest_path, Path(batch.manifest_path).read_text(encoding="utf-8")
+                    result = (batch.ledger_path, batch.manifest_path,
+                              Path(batch.manifest_path).read_text(encoding="utf-8"))
+                    session.commit()
+                    return result
             errors = RV.validate(session, batch, people=True)
             if errors:
                 raise ValueError("；".join(errors))

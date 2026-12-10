@@ -31,6 +31,8 @@ B_DRAFT = "draft"               # 已组批，待确认明细
 B_CONFIRMING = "confirming"     # 对话确认中
 B_READY = "ready"               # 已确认，待生成
 B_DONE = "done"                 # 已出表
+B_VOID = "void"                 # 已作废，保留记录与原件
+B_EDITABLE = frozenset((B_DRAFT, B_CONFIRMING, B_READY))
 
 Money = Numeric(12, 2)          # 金额一律用定点数，避免浮点累加误差
 
