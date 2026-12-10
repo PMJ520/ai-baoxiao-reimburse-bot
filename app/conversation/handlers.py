@@ -249,6 +249,8 @@ def _on_text(channel, session, conv, msg):
     cmd = S.command_for(msg.text, conv.state)
     if conv.state in S.ORGANIZING:
         S.push_history(session, conv, "user", msg.text)
+    if _answer_batch_question(channel, session, conv, msg):
+        return
     awaiting = (conv.context or {}).get("awaiting")
     if not cmd:
         # 正在等用户回答时，任何文本都要接住
@@ -476,6 +478,75 @@ def _status(channel, session, conv, msg):
         f"待决定 {len(RV.pending(b))} 笔，状态 {b.status}。")
 
 
+def _seqs(seqs):
+    shown = '、'.join(map(str, seqs[:8]))
+    return f"第 {shown} 笔" if len(seqs) <= 8 else f"第 {shown} 等 {len(seqs)} 笔"
+
+
+def _field_gaps(batch):
+    items = RV.selected(batch)
+    descriptions = [it.seq for it in items if not (it.detail or '').strip()]
+    categories = [it.seq for it in items if not (it.category or '').strip()]
+    lines = []
+    if descriptions:
+        lines.append(f"{len(descriptions)} 笔缺费用说明（{_seqs(descriptions)}）。")
+    if categories:
+        lines.append(f"{len(categories)} 笔缺费用类别（{_seqs(categories)}）。")
+    return lines
+
+
+def _answer_batch_question(channel, session, conv, msg):
+    """材料状态和字段解释由真实批次回答，不能交给模型猜或当成修改。"""
+    text = (msg.text or '').strip()
+    material = re.search(
+        r"(?:材料|单据|凭证).*(?:齐(?:全)?(?:了)?(?:吗|么|没|没有)|缺什么|缺哪些|是否齐全|[?？])"
+        r"|(?:缺什么|缺哪些).*(?:材料|单据|凭证)"
+        r"|(?:有没有|没有|缺不缺).*(?:发票|截图|行程单).*(?:吗|么|[?？])", text)
+    detail = re.fullmatch(r"(?:什么明细|什么费用说明|明细(?:是|指)什么|要填什么明细|怎么填明细)[?？。]*", text)
+    if not material and not detail:
+        return False
+    batch = session.get(M.Batch, conv.batch_id) if conv.batch_id else None
+    if not batch:
+        channel.send_text(msg.chat_id, "当前没有进行中的批次，请先指定消费时间范围整理。")
+        return True
+    from ..services.enrich import source_items, factual_detail
+    if detail:
+        lines = ["明细是报销表里的费用说明，与费用类别分开。商户、发票项目和起止地点已有的可以直接使用，无需重新逐笔录入。"]
+        examples = [f"候选 {row['id']}：{factual_detail(row)}"
+                    for row in source_items(session, batch, RV.selected(batch)) if factual_detail(row)]
+        lines.extend(examples[:3])
+        lines.append("额外的出差或业务事由可统一补充；不会替你猜成通勤或客户拜访。")
+    else:
+        current = [it for it in batch.items if RV.included(it) or
+                   (it.evidence and it.evidence.decision == 'pending')]
+        missing_pay = [it.seq for it in current if not it.document_id]
+        missing_invoice = [it.seq for it in current if not it.invoice_document_id or
+                           it.invoice_amount is None or (it.amount is not None and it.invoice_amount < it.amount)]
+        unlinked_trip = [it.seq for it in current if not it.evidence or not it.evidence.itinerary_document_id]
+        invalid = [it.seq for it in current if it.amount is None or it.occurred_at is None]
+        lines = [f"本批候选 {len(batch.items)} 笔，已纳入 {len(RV.selected(batch))} 笔，待核对决定 {len(RV.pending(batch))} 笔。",
+                 "材料关联情况（不包含已排除或暂缓的候选）："]
+        lines.append(f"缺支付截图 {len(missing_pay)} 笔" + (f"（{_seqs(missing_pay)}）" if missing_pay else ""))
+        lines.append(f"未关联发票或发票覆盖不足 {len(missing_invoice)} 笔" + (f"（{_seqs(missing_invoice)}）" if missing_invoice else ""))
+        lines.append(f"未关联行程单 {len(unlinked_trip)} 笔（是否需要行程单取决于费用类型）")
+        if invalid:
+            lines.append(f"另有 {len(invalid)} 笔金额或时间未识别（{_seqs(invalid)}）。")
+        if RV.pending(batch):
+            lines.append("有材料关联待确认，请回复「核对」查看候选；费用类别的修改不会代替核对决定。")
+        from ..services.material_check import for_batch, lines as check_lines
+        check = for_batch(session, batch)
+        if check:
+            lines.extend(check_lines(check))
+        lines.append("报销表填写情况（与材料缺失分开）：")
+    gaps = _field_gaps(batch)
+    if not RV.selected(batch):
+        lines.append("当前尚未纳入费用，请先完成材料核对，再确认费用说明和类别。")
+    else:
+        lines.extend(gaps or ["已纳入费用的说明和类别均已填写；这不代表所有材料均已齐全。"])
+    channel.send_post(msg.chat_id, "材料状态" if material else "费用说明怎么填", lines)
+    return True
+
+
 def _continue_flow(channel, session, conv, msg):
     """流程中的非指令文本：按当前在等什么来解释。"""
     awaiting = (conv.context or {}).get("awaiting")
@@ -555,6 +626,9 @@ _AMEND_SYS = """用户在核对一批费用报销条目，现在提出修改或�
 
 7. 用户表示认可、要继续往下走（"可以""没问题""出台账"，也可能有错别字
    如"出台张"）时，把 proceed 设为 true，其余字段留空。
+8. 材料是否齐全要根据给出的凭证关联回答，不得因为费用说明为空就声称缺材料。
+   起止地点和发票项目已提供时直接使用，不能要求用户逐笔重新输入。
+   用户只说类别时不要推断通勤、出差或客户拜访等业务事由。
 
 输出格式（各字段都可省略）：
 {{"updates": [{{"seq": 2, "detail": "...", "category": "招待费"}}],
@@ -566,7 +640,7 @@ _AMEND_SYS = """用户在核对一批费用报销条目，现在提出修改或�
 
 
 def _amend(channel, session, conv, msg):
-    from ..services.enrich import CATEGORIES
+    from ..services.enrich import CATEGORIES, source_items, _brief, factual_detail
     from ..services.llm import get_client, parse_json
     import json as _json
 
@@ -574,10 +648,12 @@ def _amend(channel, session, conv, msg):
     if not b:
         return channel.send_text(msg.chat_id, "当前没有进行中的批次。")
 
-    items = [{"seq": it.seq, "金额": float(it.amount) if it.amount is not None else None,
-              "当前明细": it.detail, "当前类别": it.category,
-              "商户": it.document.merchant if it.document else None}
-             for it in b.items if RV.included(it)]
+    sources = source_items(session, b, RV.selected(b))
+    items = [{**_brief(row), "seq": row['id'],
+              "当前明细": row['detail'], "当前类别": row['category'],
+              "支付截图": bool(it.document_id), "发票": bool(it.invoice_document_id),
+              "行程单": bool(it.evidence and it.evidence.itinerary_document_id)}
+             for row, it in zip(sources, RV.selected(b))]
     # 整理期内上下文不设限：这一段从"开始整理"到"确认数据表"是一个完整的
     # 语义单元，前面任何一句都可能是后文的前提（"那就只要3、6两笔"里的"那"
     # 指向哪一轮，只有看过全程才知道）
@@ -587,17 +663,33 @@ def _amend(channel, session, conv, msg):
         payload["之前的对话"] = [f"{h['role']}: {h['text']}" for h in hist]
     if folded:
         payload["提示"] = "对话过长，前面若干轮已折叠，如需精确请让用户重述"
-    try:
-        cli = get_client()
-        raw = cli.complete(_AMEND_SYS.format(categories="、".join(CATEGORIES)),
-                           _json.dumps(payload, ensure_ascii=False))
-        data = parse_json(raw)
-    except Exception:
-        log.warning("理解修改意图失败", exc_info=True)
-        return channel.send_text(
-            msg.chat_id,
-            "我没能理解这句话。可以说得具体些，例如"
-            "「第2笔改成招待费」或「都是出差打车」。")
+    category_all = re.fullmatch(
+        r"(?:全部|所有|这些|当前|全)?(?:费用|条目)?(?:全都|都)?(?:是|算|归为|改为|改成|标为)\s*("
+        + '|'.join(map(re.escape, CATEGORIES)) + r")[。！!]*", (msg.text or '').strip())
+    if category_all:
+        category = category_all[1]
+        updates = [{"seq": row['id'], "category": category,
+                    "detail": row['detail'] or factual_detail(row)} for row in sources]
+        changed = sum(row['category'] != category for row in sources)
+        filled = sum(not row['detail'] and bool(factual_detail(row)) for row in sources)
+        reply = (f"已将 {changed} 笔类别设置为{category}。" if changed else
+                 f"当前 {len(sources)} 笔类别已经是{category}。")
+        if filled:
+            reply += f"已按现有商户、发票项目或行程补全 {filled} 笔费用说明，请核对。"
+            reply += '\n' + '\n'.join(f"候选 {u['seq']}：{u['detail']}" for u in updates[:3])
+        data = {"updates": updates, "reply": reply}
+    else:
+        try:
+            cli = get_client()
+            raw = cli.complete(_AMEND_SYS.format(categories="、".join(CATEGORIES)),
+                               _json.dumps(payload, ensure_ascii=False))
+            data = parse_json(raw)
+        except Exception:
+            log.warning("理解修改意图失败", exc_info=True)
+            return channel.send_text(
+                msg.chat_id,
+                "我没能理解这句话。可以说得具体些，例如"
+                "「第2笔改成招待费」或「都是出差打车」。")
 
     # 用户只是表示"可以了、继续"：在数据表阶段就直接出台账。
     # 关键词认不出错别字，这一层由模型兜住
@@ -617,13 +709,18 @@ def _amend(channel, session, conv, msg):
     n = 0
     for u in (data.get("updates") or []):
         it = by_seq.get(u.get("seq"))
-        if not it:
+        if not it or not RV.included(it):
             continue
+        changed = False
         if u.get("detail"):
+            changed |= it.detail != u["detail"]
             it.detail = u["detail"]
         if u.get("category") in CATEGORIES:
+            changed |= it.category != u["category"]
             it.category = u["category"]
-        n += 1
+        n += int(changed)
+    if n:
+        b.datasheet_path = None
 
     # 移出条目是有副作用的动作，执行后必须回显清楚，不能默默改完
     keep = {int(x) for x in (data.get("keep_only") or []) if str(x).isdigit()}
@@ -645,11 +742,14 @@ def _amend(channel, session, conv, msg):
         reply += (f"\n已移出第 {'、'.join(map(str, moved))} 笔，共 {len(moved)} 笔；"
                   f"它们的原件仍在待整理池里，下次整理还会出现。"
                   f"本批现有 {len(RV.selected(b))} 笔纳入报销；候选序号保持不变。")
-    left = [it.seq for it in RV.selected(b) if not (it.detail and it.category)]
+    gaps = _field_gaps(b)
     if not RV.selected(b):
         reply += "\n本批已经没有条目了，说「取消」可以重来。"
-    elif left:
-        reply += f"\n还有 {len(left)} 笔待填（第 {'、'.join(map(str, left[:8]))} 笔）。"
+    elif gaps:
+        reply += '\n' + '\n'.join(gaps)
+        reply += '\n费用说明可按现有商户或路线填写，也可统一补充用途。'
+        if all(it.category for it in RV.selected(b)):
+            reply += '费用类别已填写，无需重复设置。'
     else:
         reply += "\n全部填好了，回「确认」即可出表。"
     channel.send_text(msg.chat_id, reply)
@@ -667,9 +767,9 @@ def _propose(channel, session, conv, msg, batch):
     """让模型提议费用明细与类别，按类别归组呈现。
 
     归组是为了让用户一次看清、一次确认——二十笔一笔一问会耗尽耐心。
-    模型不可用时退回纯人工填写，不阻断流程。
+    模型不可用时先复用单据事实，只追问真正缺少的字段。
     """
-    from ..services.enrich import pending_fields, propose
+    from ..services.enrich import pending_fields, propose, source_items, factual_detail
 
     try:
         RV.ensure_editable(batch)
@@ -687,43 +787,30 @@ def _propose(channel, session, conv, msg, batch):
 
     # 单据上已经写明的信息要一并交给模型，否则它只能把这些也列成"请你补充"，
     # 等于让用户重新提供自己刚上传过的东西
-    from ..services.batch import trip_info
-    trips = trip_info(session, batch)
-    payload = []
-    for it in todo:
-        d = {"id": it.seq, "occurred_at": it.occurred_at,
-             "amount": float(it.amount) if it.amount is not None else None,
-             "merchant": it.document.merchant if it.document else None}
-        inv = it.invoice
-        if inv and (inv.parsed or {}).get("items"):
-            d["invoice_items"] = "、".join(inv.parsed["items"])
-        d.update(trips.get(it.seq) or {})
-        payload.append(d)
+    payload = source_items(session, batch, todo)
     props = propose(payload)
     try:
         RV.ensure_editable(batch, session=session)
     except ValueError as exc:
         return channel.send_text(msg.chat_id, str(exc))
-    if not props:
-        S.transition(session, conv, S.CONFIRMING, awaiting="manual_detail")
-        return channel.send_text(
-            msg.chat_id,
-            "模型暂时不可用，需要你直接告诉我这些费用的用途和类别。\n"
-            "例如：「都是出差打车，交通费」")
-
-    by_seq = {it.seq: it for it in batch.items}
-    for seq, pr in props.items():
-        it = by_seq.get(seq)
-        if it:
-            it.detail = pr["detail"]
-            it.category = pr["category"]
+    # 模型不可用或漏回记录时仍可复述单据事实；类别只沿用用户已填或明确的行程。
+    applied = {}
+    for it, row in zip(todo, payload):
+        pr = props.get(it.seq) or {}
+        detail = pr.get('detail') or factual_detail(row)
+        category = pr.get('category') or ('交通费' if row.get('route') else None)
+        it.detail = it.detail or detail or None
+        it.category = it.category or category
+        if it.detail or it.category:
+            applied[it.seq] = {**pr, 'detail': it.detail or '费用说明待补',
+                               'category': it.category or '类别待补'}
     session.commit()
 
     groups = {}
-    for seq, pr in props.items():
+    for seq, pr in applied.items():
         groups.setdefault(pr["category"], []).append((seq, pr["detail"]))
 
-    lines = ["我按商户和发票项目做了如下判断，请你过目："]
+    lines = ["以下费用说明依据已有商户、发票项目和行程整理，请你过目："]
     for cat, items in sorted(groups.items(), key=lambda x: -len(x[1])):
         lines.append("")
         lines.append(f"【{cat}】{len(items)} 笔")
@@ -732,7 +819,7 @@ def _propose(channel, session, conv, msg, batch):
         if len(items) > 6:
             lines.append(f"  …… 另有 {len(items) - 6} 笔同类")
 
-    need = pending_fields(props)
+    need = pending_fields(applied)
     if need:
         lines.append("")
         lines.append("以下信息只有你知道，需要补充：")
@@ -741,7 +828,12 @@ def _propose(channel, session, conv, msg, batch):
         lines.append("")
         lines.append("直接告诉我即可，例如「第2笔是招待张总，3人」。")
     lines.append("")
-    lines.append("没问题就回「确认」，要改就直接说。")
+    gaps = _field_gaps(batch)
+    lines.extend(gaps)
+    if gaps:
+        lines.append("仅需补充上述缺项；类别相同可说「都是交通费」，已有商户和路线无需重新逐笔录入。")
+    else:
+        lines.append("没问题就回「确认」，要改就直接说；额外业务事由可以统一补充。")
 
     S.transition(session, conv, S.CONFIRMING, batch_id=batch.id, awaiting="confirm")
     channel.send_post(msg.chat_id, "费用明细待确认", lines)
@@ -755,10 +847,7 @@ def _confirm(channel, session, conv, msg):
         return _review_notice(channel, session, conv, msg, b)
     miss = [it.seq for it in RV.selected(b) if not (it.detail and it.category)]
     if miss:
-        return channel.send_text(
-            msg.chat_id,
-            f"还有 {len(miss)} 笔没填明细（第 {'、'.join(map(str, miss[:8]))} 笔），"
-            f"补齐后再确认。")
+        return _propose(channel, session, conv, msg, b)
     # 直接出通用数据表。需求人/经办人是台账的列，数据表里没有这些字段，
     # 这时候问等于提前打断核对节奏
     return _export(channel, session, conv, msg)

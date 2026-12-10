@@ -29,6 +29,9 @@ SYSTEM = """你在帮用户整理公司费用报销台账。用户会给你若�
 4. 费用类别只能从这个列表里选：{categories}
 5. 拿不准的用 confidence 标低，不要硬猜。
 6. 只输出 JSON，不要任何解释文字。
+7. 类别与费用说明是不同字段。用户已确认的类别应保留；商户、发票项目和起止地点
+   已能说明消费内容时，可以据此形成费用说明供确认，不要强制每笔额外提供出差事由。
+   通勤、客户拜访、出差等业务目的只有用户明确提供时才能写入。
 
 输出格式：
 {{"items": [{{"id": 1, "detail": "...", "category": "交通费",
@@ -55,14 +58,42 @@ def _brief(item):
         d["起止地点"] = item["route"]        # 行程单上写着，不必再问用户
     if item.get("car"):
         d["车型"] = item["car"]
+    if item.get("category"):
+        d["已确认类别"] = item["category"]
+    if item.get("detail"):
+        d["已有费用说明"] = item["detail"]
     return d
+
+
+def source_items(session, batch, items):
+    """提议、修改共用同一份单据事实，避免修改对话丢失已有路线。"""
+    from .batch import trip_info
+    trips = trip_info(session, batch)
+    out = []
+    for it in items:
+        d = {"id": it.seq, "occurred_at": it.occurred_at,
+             "amount": float(it.amount) if it.amount is not None else None,
+             "merchant": it.document.merchant if it.document else None,
+             "detail": it.detail, "category": it.category}
+        if it.invoice and (it.invoice.parsed or {}).get("items"):
+            d["invoice_items"] = "、".join(it.invoice.parsed["items"])
+        d.update(trips.get(it.seq) or {})
+        out.append(d)
+    return out
+
+
+def factual_detail(item):
+    """只复述已知消费内容，绝不从费用类别推断出差、通勤或客户拜访。"""
+    facts = [str(item[k]).strip() for k in ("merchant", "invoice_items", "route")
+             if item.get(k) and str(item[k]).strip() not in ("未知", "—")]
+    return "；".join(dict.fromkeys(facts))
 
 
 def propose(items, *, client=None, hint=""):
     """为一批记录提议明细与类别。
 
     返回 {id: {detail, category, needs, confidence}}。
-    模型不可用或解析失败时返回空字典——上层据此退回纯人工填写，不阻断流程。
+    模型不可用或解析失败时返回空字典，上层仍可复用单据事实形成费用说明。
     """
     items = [i for i in items if i.get("id") is not None]
     if not items:

@@ -855,6 +855,140 @@ class RegressionTests(unittest.TestCase):
                 H._amend(Channel(),self.s,conv,self.chat_message('继续'),)
         self.assertEqual(observed,[False])
 
+    def test_screenshot_dialogue_24_categories_uses_sources_and_does_not_loop(self):
+        for i in range(24):
+            d=self.document(10,self.now+timedelta(hours=i));d.merchant='滴滴轻享打车'
+        self.s.commit();self.trips(24);self.document(240,kind=M.KIND_INVOICE)
+        b=self.batch();conv=self.conversation(b);channel=Channel()
+        S.transition(self.s,conv,S.CONFIRMING,awaiting='manual_detail')
+        with patch('app.services.llm.get_client',side_effect=RuntimeError('offline')) as model:
+            H._on_text(channel,self.s,conv,self.chat_message('都是交通费'))
+            self.assertTrue(all(it.category=='交通费' and it.detail for it in b.items))
+            self.assertIn('A0 → B0',b.items[0].detail)
+            self.assertIn('补全 24 笔费用说明',str(channel.messages))
+            self.assertNotIn('24 笔待填',str(channel.messages))
+            H._on_text(channel,self.s,conv,self.chat_message('当前材料齐了没？'))
+            status=str(channel.messages[-1])
+            self.assertIn('缺支付截图 0 笔',status)
+            self.assertIn('发票覆盖不足 0 笔',status)
+            self.assertIn('费用的说明和类别均已填写',status)
+            H._on_text(channel,self.s,conv,self.chat_message('什么明细？'))
+            self.assertIn('A0 → B0',str(channel.messages[-1]))
+            before=[(it.detail,it.category) for it in b.items]
+            b.datasheet_path='previous.xlsx';self.s.commit()
+            H._on_text(channel,self.s,conv,self.chat_message('全部都是交通费'))
+            self.assertIn('已经是交通费',str(channel.messages[-1]))
+            self.assertEqual(before,[(it.detail,it.category) for it in b.items])
+            self.assertEqual(b.datasheet_path,'previous.xlsx')
+            model.assert_not_called()
+        self.assertEqual(conv.state,S.CONFIRMING)
+        self.assertEqual(b.status,M.B_DRAFT)
+        self.assertTrue(all(word not in it.detail for it in b.items for word in ['通勤','客户拜访','出差']))
+
+    def test_material_questions_report_real_missing_sources_without_mutating_fields(self):
+        self.document(10);self.trips(2);b=self.ready(self.batch())
+        conv=self.conversation(b);S.transition(self.s,conv,S.CONFIRMING,awaiting='confirm')
+        channel=Channel();before=[(it.detail,it.category,it.evidence.decision) for it in b.items]
+        with patch('app.services.llm.get_client',side_effect=AssertionError('query must not use model')):
+            for text in ['材料齐全了吗？','还缺哪些材料？','这些没有行程单吗？']:
+                H._on_text(channel,self.s,conv,self.chat_message(text))
+                answer=str(channel.messages[-1])
+                self.assertIn('缺支付截图 1 笔',answer)
+                self.assertIn('发票覆盖不足 2 笔',answer)
+                self.assertIn('费用的说明和类别均已填写',answer)
+                self.assertEqual(before,[(it.detail,it.category,it.evidence.decision) for it in b.items])
+        self.assertEqual(conv.context['awaiting'],'confirm')
+        self.assertFalse(b.datasheet_path)
+
+    def test_material_query_during_review_keeps_review_decisions(self):
+        self.document(10);b=self.batch();conv=self.conversation(b);channel=Channel()
+        with patch('app.services.llm.get_client',side_effect=AssertionError('no model')):
+            H._on_text(channel,self.s,conv,self.chat_message('当前材料齐了没？'))
+        self.assertIn('待核对决定 1 笔',str(channel.messages))
+        self.assertIn('当前尚未纳入费用',str(channel.messages))
+        self.assertNotIn('说明和类别均已填写',str(channel.messages))
+        self.assertEqual(conv.context['awaiting'],'review')
+        self.assertEqual(b.items[0].evidence.decision,'pending')
+
+    def test_bulk_category_without_known_sources_asks_for_exact_missing_field(self):
+        for i in range(24):self.document(10,self.now+timedelta(hours=i))
+        b=self.batch();RV.decide(self.s,b,[it.seq for it in b.items],'include');self.s.commit()
+        conv=self.conversation(b);S.transition(self.s,conv,S.CONFIRMING,awaiting='manual_detail')
+        channel=Channel()
+        with patch('app.services.llm.get_client',side_effect=AssertionError('no model')):
+            H._on_text(channel,self.s,conv,self.chat_message('都是交通费'))
+        text=str(channel.messages)
+        self.assertIn('24 笔缺费用说明',text)
+        self.assertIn('等 24 笔',text)
+        self.assertNotIn('缺费用类别',text)
+        self.assertTrue(all(it.category=='交通费' and not it.detail for it in b.items))
+
+    def test_amend_model_receives_routes_invoice_items_and_existing_category(self):
+        self.document(10);self.trips(1)
+        invoice=self.document(10,kind=M.KIND_INVOICE,parsed={'items':['客运服务']})
+        b=self.batch();it=b.items[0];it.category='交通费';self.s.commit()
+        conv=self.conversation(b);captured=[]
+        def complete(system,user):
+            captured.append(json.loads(user))
+            return json.dumps({'updates':[{'seq':1,'detail':'客户拜访：A0 → B0'}]})
+        with patch('app.services.llm.get_client',return_value=SimpleNamespace(complete=complete)):
+            H._amend(Channel(),self.s,conv,self.chat_message('这笔是客户拜访'))
+        row=captured[0]['条目'][0]
+        self.assertEqual(row['起止地点'],'A0 → B0')
+        self.assertEqual(row['发票项目'],'客运服务')
+        self.assertEqual(row['已确认类别'],'交通费')
+        self.assertTrue(row['行程单']);self.assertTrue(row['支付截图']);self.assertTrue(row['发票'])
+        self.assertEqual(it.detail,'客户拜访：A0 → B0')
+        self.assertEqual(it.invoice_document_id,invoice.id)
+
+    def test_proposal_fallback_uses_facts_preserves_manual_content_and_excludes_others(self):
+        self.document(10);self.trips(3);b=self.batch()
+        self.ready(b)
+        b.items[0].detail=None;b.items[0].category='差旅费'
+        b.items[1].detail='用户填写的说明';b.items[1].category=None
+        RV.decide(self.s,b,[3],'defer');self.s.commit()
+        old=b.items[2].detail;conv=self.conversation(b);channel=Channel()
+        with patch('app.services.enrich.propose',return_value={}):
+            H._propose(channel,self.s,conv,self.chat_message('确认'),b)
+        self.assertEqual(b.items[0].detail,'A0 → B0')
+        self.assertEqual(b.items[0].category,'差旅费')
+        self.assertEqual(b.items[1].detail,'用户填写的说明')
+        self.assertEqual(b.items[1].category,'交通费')
+        self.assertEqual(b.items[2].detail,old)
+        self.assertNotIn('出差',b.items[0].detail)
+        self.assertIn('回「确认」',str(channel.messages))
+
+    def test_confirm_missing_fields_proposes_from_sources_before_exporting(self):
+        self.document(10);self.trips(1);b=self.batch();conv=self.conversation(b)
+        with patch('app.services.enrich.propose',return_value={}):
+            with patch('app.conversation.handlers._export') as export:
+                H._confirm(Channel(),self.s,conv,self.chat_message('确认'))
+                export.assert_not_called()
+                self.assertEqual(b.items[0].detail,'A0 → B0')
+                H._confirm(Channel(),self.s,conv,self.chat_message('确认'))
+                export.assert_called_once()
+
+    def test_bulk_category_preserves_user_description_and_nonselected_candidates(self):
+        self.document(10);self.trips(2);b=self.batch();self.ready(b)
+        b.items[0].detail='用户原有说明'
+        RV.decide(self.s,b,[2],'defer');self.s.commit()
+        original=(b.items[1].detail,b.items[1].category,b.items[1].evidence.decision)
+        conv=self.conversation(b)
+        with patch('app.services.llm.get_client',side_effect=AssertionError('no model')):
+            H._amend(Channel(),self.s,conv,self.chat_message('全部都是差旅费'))
+        self.assertEqual(b.items[0].detail,'用户原有说明')
+        self.assertEqual(b.items[0].category,'差旅费')
+        self.assertEqual((b.items[1].detail,b.items[1].category,b.items[1].evidence.decision),original)
+
+    def test_generic_model_update_does_not_modify_excluded_candidate(self):
+        self.document(10);self.trips(2);b=self.ready(self.batch())
+        RV.decide(self.s,b,[2],'exclude');self.s.commit();conv=self.conversation(b)
+        before=(b.items[1].detail,b.items[1].category)
+        response={'updates':[{'seq':2,'detail':'wrong','category':'办公费'}]}
+        with patch('app.services.llm.get_client',return_value=SimpleNamespace(complete=lambda *a,**k:json.dumps(response))):
+            H._amend(Channel(),self.s,conv,self.chat_message('修改第2笔'))
+        self.assertEqual((b.items[1].detail,b.items[1].category),before)
+
     def test_ledger_flow_releases_review_transaction_before_export(self):
         self.document(10);b=self.ready(self.batch());EX.build_datasheet(self.s,b)
         conv=self.conversation(b,state=S.SHEET_REVIEW)
