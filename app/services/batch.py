@@ -77,7 +77,7 @@ def _itineraries(docs):
     return out
 
 
-def reconcile(session, start: datetime, end: datetime):
+def reconcile(session, start: datetime, end: datetime, *, rejected_pairs=(), confirmed_pairs=()):
     """按消费周期双向核对，保留单边记录供用户决定。"""
     from . import dedup
     if start > end:
@@ -105,16 +105,48 @@ def reconcile(session, start: datetime, end: datetime):
     rows = [r for r in all_rows if (r["time_dt"] is None or start <= r["time_dt"] <= end)
             and r["trip_key"] not in used_keys]
     candidates = []
+    rejected_pairs = set(rejected_pairs)
     links = {}
     for p in pays:
-        hits = [r for r in rows if MT.find_trip([r], p["occurred_at"], p["amount"])]
+        hits = [r for r in rows if (p["id"], r["trip_key"]) not in rejected_pairs
+                and MT.find_trip([r], p["occurred_at"], p["amount"])]
         links[p["id"]] = hits
+    exact_payments = {pid for pid, hits in links.items() if hits}
+    exact_trips = {r["trip_key"] for hits in links.values() for r in hits}
+    for p in pays:
+        if p["id"] not in exact_payments:
+            links[p["id"]] = [r for r in MT.different_amount_candidates(rows, p["occurred_at"], p["amount"])
+                               if r["trip_key"] not in exact_trips
+                               and (p["id"], r["trip_key"]) not in rejected_pairs]
+    # 人工确认过的关联优先于重新生成的备选；原件金额或时间变化则重新核对。
+    confirmed = {}
+    for choice in confirmed_pairs:
+        pay = next((p for p in pays if p["id"] == choice["document_id"]), None)
+        trip = next((r for r in rows if r["trip_key"] == choice["trip_key"]), None)
+        if not pay or not trip or pay["amount"] is None or not pay["occurred_at"] or trip["amt"] is None or not trip["time_dt"]:
+            continue
+        facts = MT.trip_match_facts(trip, pay["occurred_at"], pay["amount"])
+        if all(choice.get(key, facts[key]) == facts[key] for key in
+               ("payment_amount", "payment_time", "trip_amount", "trip_time")):
+            confirmed[pay["id"]] = trip
+    confirmed = {pid: trip for pid, trip in confirmed.items()
+                 if sum(other["trip_key"] == trip["trip_key"] for other in confirmed.values()) == 1}
+    taken = {trip["trip_key"] for trip in confirmed.values()}
+    for pid, hits in links.items():
+        links[pid] = [confirmed[pid]] if pid in confirmed else [r for r in hits if r["trip_key"] not in taken]
+    for pid, trip in confirmed.items():
+        pay = next(p for p in pays if p["id"] == pid)
+        if abs(pay["amount"] - float(trip["amt"])) < 0.005:
+            exact_payments.add(pid)
+        else:
+            exact_payments.discard(pid)
     used_trips = set()
     for p in pays:
         hits = links[p["id"]]
         unique = (len(hits) == 1 and
                   sum(hits[0] in rs for rs in links.values()) == 1)
-        kind = "matched" if unique else ("ambiguous" if hits else "payment_only")
+        kind = ("matched" if unique and p["id"] in exact_payments else
+                "amount_mismatch" if unique else "ambiguous" if hits else "payment_only")
         if p["amount"] is None or p["occurred_at"] is None:
             kind = "unparsed"
         trip = hits[0] if unique else None
@@ -131,14 +163,19 @@ def reconcile(session, start: datetime, end: datetime):
                     and abs((p["occurred_at"] - other["occurred_at"]).total_seconds()) <= 60]
         if suspects:
             facts["possible_duplicates"] = suspects
-            if not unique and kind != "unparsed":
+            if not unique and kind not in ("unparsed", "already_used"):
                 kind = "suspected_duplicate" if not hits else "ambiguous"
         if trip:
             used_trips.add(trip["trip_key"])
             facts.update(route=trip["route"], car=trip["car"], trip_n=trip["n"])
+            facts.update(MT.trip_match_facts(trip, p["occurred_at"], p["amount"]))
+            facts["match_method"] = ("user_confirmed" if p["id"] in confirmed else
+                                     "exact_amount" if kind == "matched" else "time_with_amount_difference")
+            if p["id"] in confirmed:
+                facts["pair_confirmed"] = True
         if hits and not unique:
             facts["possible_trips"] = [r["trip_key"] for r in hits]
-        candidates.append({**p, "kind": kind, "decision": "include" if unique else "pending",
+        candidates.append({**p, "kind": kind, "decision": "include" if kind == "matched" else "pending",
                            "trip": trip, "facts": facts})
     for trip in rows:
         if trip["trip_key"] in used_trips:
@@ -160,6 +197,9 @@ def reconcile(session, start: datetime, end: datetime):
     checks = []
     for plan in plans:
         candidates, check = MT.allocate_invoice(candidates, plan["invoice"], plan["shares"])
+        for c in candidates:
+            if c["id"] in plan["shares"] and c.get("trip"):
+                c["facts"]["invoice_source_trip_key"] = c["trip"]["trip_key"]
         check.update(source_doc_id=plan["source_doc_id"], matched=plan["matched"], expected=plan["expected"])
         checks.append(check)
     from .review import LABELS
@@ -270,7 +310,16 @@ def refresh_review(session, batch):
     ensure_editable(batch, session=session)
     if batch.period_start is None or batch.period_end is None:
         return
-    rec = reconcile(session, batch.period_start, batch.period_end)
+    rejected = [(it.document_id, key) for it in batch.items if it.document_id and it.evidence
+                for key in it.evidence.facts.get("rejected_trip_keys", [])]
+    confirmed = [{"document_id": it.document_id, "trip_key": it.evidence.trip_key,
+                  "payment_amount": it.evidence.facts.get("payment_amount", float(it.amount)),
+                  "payment_time": it.evidence.facts.get("payment_time", it.occurred_at.isoformat()),
+                  **{key: it.evidence.facts[key] for key in ("trip_amount", "trip_time") if key in it.evidence.facts}}
+                 for it in batch.items if it.document_id and it.amount is not None and it.occurred_at
+                 and it.evidence and it.evidence.trip_key and it.evidence.decision == "include"
+                 and (it.evidence.facts.get("pair_confirmed") or it.evidence.kind == "amount_mismatch")]
+    rec = reconcile(session, batch.period_start, batch.period_end, rejected_pairs=rejected, confirmed_pairs=confirmed)
     by_doc = {it.document_id: it for it in batch.items if it.document_id}
     by_trip = {it.evidence.trip_key: it for it in batch.items
                if not it.document_id and it.evidence and it.evidence.trip_key}
@@ -288,6 +337,20 @@ def refresh_review(session, batch):
             batch.items.append(item)
         ev = item.evidence
         decision = ev.decision if ev and ev.decision != "pending" else candidate["decision"]
+        if not doc_id and ev and ev.decision == "exclude" and ev.facts.get("linked_to"):
+            decision = candidate["decision"]
+        if ev and ev.trip_key and doc_id and decision == "include" and not trip:
+            decision = "pending"
+        if candidate["kind"] == "amount_mismatch" and decision == "include":
+            same_pair = (ev and trip and ev.trip_key == trip["trip_key"] and (
+                (ev.kind == "amount_mismatch" and all(
+                    ev.facts.get(key) == candidate["facts"].get(key) for key in
+                    ("payment_amount", "trip_amount", "payment_time", "trip_time"))) or
+                (ev.facts.get("pair_confirmed") and item.occurred_at == candidate["occurred_at"]
+                 and item.amount is not None and round(float(item.amount), 2) == round(candidate["amount"], 2)
+                 and ev.facts.get("trip_amount", candidate["facts"]["trip_amount"]) == candidate["facts"]["trip_amount"])))
+            if not same_pair:
+                decision = "pending"
         corrected = ev and ev.facts.get("corrected_by_user") and not doc_id
         old_facts = {k: v for k, v in ev.facts.items() if k != "source_changed"} if ev else {}
         if ev is None:

@@ -738,6 +738,304 @@ class RegressionTests(unittest.TestCase):
             H._make_ledger(Channel(),self.s,conv,self.chat_message('出台账'))
         self.assertEqual(observed,[False])
 
+    def different_amount_materials(self):
+        payments=[(datetime(2026,9,4,7,57),152.4),(datetime(2026,9,4,21,50),174.3),
+                  (datetime(2026,9,15,8,4),162.3)]
+        pays=[self.document(amount,when) for when,amount in payments]
+        rows=[{'n':1,'time':'2026-09-04 08:06','amt':113.4,'route':'文冲 → 广州南站'},
+              {'n':2,'time':'2026-09-04 21:58','amt':128.3,'route':'广州南站 → 文冲'},
+              {'n':3,'time':'2026-09-15 08:12','amt':116.3,'route':'文冲 → 广州南站'}]
+        itinerary=self.document(None,kind=M.KIND_ITINERARY,parsed={'rows':rows,'total':358})
+        return pays,itinerary
+
+    def september_batch(self):
+        return B.create_batch(self.s,datetime(2026,9,1),datetime(2026,9,30,23,59,59))[0]
+
+    def test_reported_three_different_amount_pairs_are_suggested(self):
+        self.different_amount_materials();b=self.september_batch()
+        self.assertEqual(len(b.items),3)
+        self.assertEqual(len(RV.pending(b)),3);self.assertFalse(RV.selected(b))
+        self.assertTrue(all(it.evidence.kind=='amount_mismatch' for it in b.items))
+        self.assertEqual([it.evidence.facts['time_difference_minutes'] for it in b.items],[9,8,8])
+        self.assertEqual([it.evidence.facts['amount_difference'] for it in b.items],[39,46,46])
+        self.assertEqual([it.evidence.facts['trip_amount'] for it in b.items],[113.4,128.3,116.3])
+        self.assertEqual([float(it.amount) for it in b.items],[152.4,174.3,162.3])
+        with self.assertRaisesRegex(ValueError,'核对'):EX.build_datasheet(self.s,b)
+
+    def test_confirmed_different_amount_pairs_keep_payment_and_invoice_totals(self):
+        self.different_amount_materials()
+        invoice=self.document(358,datetime(2026,9,30),kind=M.KIND_INVOICE)
+        b=self.ready(self.september_batch())
+        self.assertEqual([float(it.invoice_amount) for it in b.items],[113.4,128.3,116.3])
+        summary=EX.category_summary(b)
+        self.assertEqual(summary['total'],489);self.assertEqual(summary['inv_ledger'],358)
+        self.assertEqual(summary['sub_total'],131)
+        EX.build_datasheet(self.s,b)
+        wb=load_workbook(b.datasheet_path)
+        self.assertIn('支付 152.40 元',wb['材料核对'].cell(2,8).value)
+        result=EX.build_ledger(self.s,b)
+        self.assertIn('行程 113.40 元',result[2]);self.assertIn('差额 +39.00 元',result[2])
+        self.assertTrue(all(it.invoice_document_id==invoice.id for it in b.items))
+        self.assertEqual(self.s.get(M.InvoiceBalance,invoice.id,populate_existing=True).used,358)
+
+    def test_exact_amount_pairing_has_priority_over_nearer_different_amount(self):
+        self.document(152.4)
+        self.document(None,kind=M.KIND_ITINERARY,parsed={'rows':[
+            {'n':1,'time':'2026-07-01 09:02','amt':113.4,'route':'nearby'},
+            {'n':2,'time':'2026-07-01 09:10','amt':152.4,'route':'exact'}],'total':265.8})
+        b=self.batch();pay=next(it for it in b.items if it.document_id)
+        self.assertEqual(pay.evidence.kind,'matched');self.assertEqual(pay.evidence.decision,'include')
+        self.assertEqual(pay.evidence.facts['route'],'exact')
+        self.assertEqual(len(RV.pending(b)),1)
+
+    def test_different_amount_many_to_many_is_not_guessed(self):
+        self.document(152.4);self.document(174.3,self.now+timedelta(minutes=2))
+        self.document(None,kind=M.KIND_ITINERARY,parsed={'rows':[
+            {'n':1,'time':'2026-07-01 09:06','amt':113.4,'route':'A'},
+            {'n':2,'time':'2026-07-01 09:08','amt':128.3,'route':'B'}],'total':241.7})
+        b=self.batch()
+        self.assertEqual(len(b.items),4)
+        self.assertTrue(all(it.evidence.kind=='ambiguous' for it in b.items))
+        with self.assertRaisesRegex(ValueError,'配对'):RV.decide(self.s,b,[it.seq for it in b.items],'include')
+
+    def test_different_amount_window_and_money_constraints(self):
+        row={'time_dt':self.now+timedelta(minutes=15),'amt':113.4}
+        self.assertEqual(MT.different_amount_candidates([row],self.now,152.4),[row])
+        row['time_dt']=self.now+timedelta(minutes=15,seconds=1)
+        self.assertEqual(MT.different_amount_candidates([row],self.now,152.4),[])
+        row['time_dt']=datetime(2026,7,2,0,5)
+        self.assertEqual(MT.different_amount_candidates([row],datetime(2026,7,1,23,57),152.4),[row])
+        row['time_dt']=self.now
+        for amount in (None,0,-1,173.41,53.39,float('nan')):
+            self.assertEqual(MT.different_amount_candidates([row],self.now,amount),[])
+
+    def test_refresh_existing_six_candidates_suggests_three_without_reapproving(self):
+        pays,doc=self.different_amount_materials()
+        b=M.Batch(period_start=datetime(2026,9,1),period_end=datetime(2026,9,30,23,59,59),status=M.B_DRAFT)
+        for seq,pay in zip((1,4,5),pays):
+            b.items.append(M.ExpenseItem(seq=seq,document_id=pay.id,amount=pay.amount,occurred_at=pay.occurred_at,
+                detail='原用途',category='交通费',evidence=M.ItemEvidence(kind='payment_only',decision='include',facts={'amount_source':'payment'})))
+        for idx,row in enumerate(doc.parsed['rows']):
+            b.items.append(M.ExpenseItem(seq=9+idx,occurred_at=datetime.strptime(row['time'],'%Y-%m-%d %H:%M'),
+                amount=row['amt'],evidence=M.ItemEvidence(kind='trip_only',decision='pending',
+                    itinerary_document_id=doc.id,trip_key=f'trip:{doc.sha256}:{idx}',facts={'amount_source':'itinerary'})))
+        self.s.add(b);self.s.commit()
+        B.refresh_review(self.s,b)
+        self.assertEqual([it.seq for it in RV.pending(b)],[1,4,5])
+        self.assertEqual(len(b.items),6);self.assertFalse(RV.selected(b))
+        self.assertTrue(all(it.detail=='原用途' for it in b.items if it.document_id))
+        self.assertTrue(all(it.evidence.facts.get('linked_to') for it in b.items if not it.document_id))
+
+    def test_refresh_keeps_confirmed_pair_but_reopens_when_amount_changes(self):
+        pays,_=self.different_amount_materials();b=self.ready(self.september_batch())
+        B.refresh_review(self.s,b);self.assertFalse(RV.pending(b))
+        pays[0].amount=153.4;self.s.commit()
+        B.refresh_review(self.s,b)
+        self.assertEqual([it.seq for it in RV.pending(b)],[1])
+        self.assertEqual(b.items[0].evidence.facts['amount_difference'],40)
+
+    def test_unpair_restores_candidates_and_is_respected_on_refresh(self):
+        self.different_amount_materials()
+        invoice=self.document(358,datetime(2026,9,30),kind=M.KIND_INVOICE)
+        b=self.september_batch()
+        trip=RV.unpair(self.s,b,1);self.s.commit()
+        self.assertEqual(b.items[0].evidence.kind,'payment_only')
+        self.assertIsNone(b.items[0].invoice_document_id)
+        self.assertEqual(trip.invoice_document_id,invoice.id)
+        self.assertEqual(float(trip.invoice_amount),113.4)
+        self.assertEqual(float(b.items[0].amount),152.4)
+        B.refresh_review(self.s,b)
+        self.assertEqual(len(b.items),4)
+        self.assertIsNone(b.items[0].evidence.trip_key)
+        self.assertEqual(b.items[0].evidence.kind,'payment_only')
+        self.assertEqual(trip.evidence.kind,'trip_only')
+        self.assertTrue(b.items[0].evidence.facts['rejected_matches'])
+
+    def test_different_amount_review_shows_evidence_and_can_unpair_in_chat(self):
+        self.different_amount_materials();b=self.september_batch();conv=self.conversation(b)
+        channel=Channel();H._review_notice(channel,self.s,conv,self.chat_message('核对'),b)
+        message=str(channel.messages)
+        for part in ('支付 152.40','行程 113.40','差额 +39.00','时间相差 9','解除配对'):
+            self.assertIn(part,message)
+        self.assertTrue(H._review_command(channel,self.s,conv,self.chat_message('解除配对 1')))
+        self.assertEqual(len(b.items),4)
+        client=TestClient(app);client.cookies.set(auth.COOKIE,auth.make_token('admin'))
+        html=client.get(f'/admin/batches/{b.id}').text
+        self.assertIn('支付 174.30',html);self.assertIn('不是同一笔，解除配对',html)
+
+    def test_unpair_api_auth_and_void_guard(self):
+        self.different_amount_materials();b=self.september_batch()
+        client=TestClient(app)
+        self.assertEqual(client.post(f'/batches/{b.id}/items/1/unpair').status_code,401)
+        client.headers['Authorization']='Bearer regression-api-token'
+        self.assertEqual(client.post(f'/batches/{b.id}/items/1/unpair').status_code,200)
+        client.post(f'/batches/{b.id}/void')
+        self.assertEqual(client.post(f'/batches/{b.id}/items/2/unpair').status_code,409)
+
+    def test_refresh_respects_explicit_manual_confirmation_of_different_amount_pair(self):
+        self.different_amount_materials();b=self.ready(self.september_batch())
+        trip=RV.unpair(self.s,b,1);self.s.commit()
+        RV.pair(self.s,b,1,trip.seq);self.s.commit()
+        B.refresh_review(self.s,b)
+        self.assertFalse(RV.pending(b))
+        self.assertEqual(len(RV.selected(b)),3)
+        self.assertEqual(RV.evidence_label(b.items[0].evidence),'金额不同，用户已确认关联')
+
+    def ambiguous_match_materials(self, invoices=False):
+        self.document(50);self.document(70,self.now+timedelta(minutes=2))
+        self.document(None,kind=M.KIND_ITINERARY,parsed={'rows':[
+            {'n':1,'time':'2026-07-01 09:05','amt':40,'route':'A'},
+            {'n':2,'time':'2026-07-01 09:07','amt':60,'route':'B'}],'total':100})
+        if invoices:
+            self.document(40,kind=M.KIND_INVOICE);self.document(60,kind=M.KIND_INVOICE)
+        return self.batch()
+
+    def test_candidate_absolute_difference_sixty_in_both_directions(self):
+        row={'time_dt':self.now+timedelta(minutes=15),'amt':100}
+        for amount in (40,100,160):
+            self.assertEqual(MT.different_amount_candidates([row],self.now,amount),[row])
+        for amount in (39.99,160.01,-1,float('inf')):
+            self.assertEqual(MT.different_amount_candidates([row],self.now,amount),[])
+        row['amt']=60
+        self.assertEqual(MT.different_amount_candidates([row],self.now,0),[row])
+        row['amt']=999940
+        self.assertEqual(MT.different_amount_candidates([row],self.now,1000000),[row])
+        row['time_dt']=self.now+timedelta(minutes=15,seconds=1)
+        self.assertEqual(MT.different_amount_candidates([row],self.now,1000000),[])
+
+    def test_lower_payment_is_a_candidate_and_invoice_coverage_is_capped(self):
+        self.document(60)
+        self.document(None,kind=M.KIND_ITINERARY,parsed={'rows':[
+            {'n':1,'time':'2026-07-01 09:05','amt':100,'route':'A'}],'total':100})
+        invoice=self.document(100,kind=M.KIND_INVOICE)
+        b=self.batch()
+        self.assertEqual(len(b.items),1);self.assertEqual(b.items[0].evidence.kind,'amount_mismatch')
+        self.assertEqual(RV.match_options(b)[0]['amount_difference'],-40)
+        self.assertFalse(RV.selected(b))
+        RV.confirm_matches(self.s,b,[{'payment_seq':1}])
+        b.items[0].detail='交通';b.items[0].category='交通费';b.requester=b.handler='测试';self.s.commit()
+        self.assertEqual(b.items[0].amount,60);self.assertEqual(b.items[0].invoice_amount,60)
+        summary=EX.category_summary(b)
+        self.assertEqual(summary['total'],60);self.assertEqual(summary['inv_ledger'],60)
+        self.assertEqual(summary['sub_total'],0)
+        EX.build_ledger(self.s,b)
+        self.assertEqual(self.s.get(M.InvoiceBalance,invoice.id,populate_existing=True).used,60)
+
+    def test_bulk_confirmation_unique_candidates(self):
+        self.different_amount_materials();b=self.september_batch()
+        options=RV.match_options(b)
+        self.assertEqual(len(options),3)
+        self.assertEqual(RV.confirm_matches(self.s,b,[{'payment_seq':row['payment_seq']} for row in options]),3)
+        self.s.commit()
+        self.assertEqual(len(RV.selected(b)),3);self.assertFalse(RV.pending(b))
+        self.assertEqual([float(i.amount) for i in RV.selected(b)],[152.4,174.3,162.3])
+
+    def test_all_ambiguous_combinations_are_offered_and_can_be_selected(self):
+        b=self.ambiguous_match_materials()
+        options=RV.match_options(b)
+        self.assertEqual({(o['payment_seq'],o['trip_seq']) for o in options},{(1,3),(1,4),(2,3),(2,4)})
+        self.assertTrue(any(o['amount_difference']<0 for o in options))
+        self.assertFalse(RV.selected(b))
+        RV.confirm_matches(self.s,b,[{'payment_seq':1,'trip_seq':3},{'payment_seq':2,'trip_seq':4}]);self.s.commit()
+        self.assertEqual(len(RV.selected(b)),2);self.assertFalse(RV.pending(b))
+        self.assertEqual([i.evidence.decision for i in b.items],['include','include','exclude','exclude'])
+
+    def test_bulk_conflicts_and_invalid_choices_leave_everything_pending(self):
+        b=self.ambiguous_match_materials()
+        for choices in ([{'payment_seq':1,'trip_seq':3},{'payment_seq':2,'trip_seq':3}],
+                        [{'payment_seq':1,'trip_seq':3},{'payment_seq':1,'trip_seq':4}],
+                        [{'payment_seq':1,'trip_seq':3},{'payment_seq':2,'trip_seq':999}]):
+            with self.assertRaises(ValueError):RV.confirm_matches(self.s,b,choices)
+            self.assertEqual(len(RV.pending(b)),4);self.assertFalse(RV.selected(b))
+
+    def test_late_bulk_pair_error_rolls_back_earlier_pairs(self):
+        b=self.ambiguous_match_materials(invoices=True)
+        unrelated=self.document(999,kind=M.KIND_INVOICE)
+        b.items[1].invoice_document_id=unrelated.id;b.items[1].invoice_amount=70;self.s.commit()
+        with self.assertRaisesRegex(ValueError,'不同发票'):
+            RV.confirm_matches(self.s,b,[{'payment_seq':1,'trip_seq':3},{'payment_seq':2,'trip_seq':4}])
+        self.assertFalse(RV.selected(b));self.assertEqual(len(RV.pending(b)),4)
+        self.assertIsNone(b.items[0].invoice_document_id)
+        self.assertEqual(b.items[1].invoice_document_id,unrelated.id)
+
+    def test_bulk_api_exposes_options_requires_auth_and_confirms_atomically(self):
+        b=self.ambiguous_match_materials();client=TestClient(app)
+        body={'pairs':[{'payment_seq':1,'trip_seq':3},{'payment_seq':2,'trip_seq':4}]}
+        self.assertEqual(client.post(f'/batches/{b.id}/matches/confirm',json=body).status_code,401)
+        client.headers['Authorization']='Bearer regression-api-token'
+        self.assertEqual(len(client.get(f'/batches/{b.id}').json()['match_options']),4)
+        bad={'pairs':[{'payment_seq':1,'trip_seq':3},{'payment_seq':2,'trip_seq':3}]}
+        self.assertEqual(client.post(f'/batches/{b.id}/matches/confirm',json=bad).status_code,409)
+        self.s.expire_all();self.assertFalse(RV.selected(b))
+        response=client.post(f'/batches/{b.id}/matches/confirm',json=body)
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(response.json(),{'confirmed':2,'pending':0})
+        client.post(f'/batches/{b.id}/void')
+        self.assertEqual(client.post(f'/batches/{b.id}/matches/confirm',json=body).status_code,409)
+
+    def test_bulk_admin_checkboxes_confirm_selected_candidates(self):
+        self.different_amount_materials();b=self.september_batch()
+        client=TestClient(app);client.cookies.set(auth.COOKIE,auth.make_token('admin'))
+        html=client.get(f'/admin/batches/{b.id}').text
+        self.assertIn('确认所选组合',html);self.assertIn('金额绝对差',html)
+        self.assertEqual(html.count('name="combinations"'),3)
+        response=client.post(f'/admin/batches/{b.id}/matches/confirm',data={'combinations':['1:linked','2:linked']},follow_redirects=False)
+        self.assertEqual(response.status_code,302,response.text)
+        self.s.expire_all();self.assertEqual(len(RV.selected(b)),2)
+        self.assertEqual([it.seq for it in RV.pending(b)],[3])
+
+    def test_bulk_chat_all_rejects_conflicts_then_explicit_selection_succeeds(self):
+        b=self.ambiguous_match_materials();conv=self.conversation(b);channel=Channel()
+        H._review_command(channel,self.s,conv,self.chat_message('确认配对 全部'))
+        self.assertFalse(RV.selected(b));self.assertIn('组合冲突',str(channel.messages))
+        with patch('app.conversation.handlers._propose') as propose:
+            H._review_command(channel,self.s,conv,self.chat_message('批量配对 1-3,2-4'))
+            propose.assert_called_once()
+        self.assertEqual(len(RV.selected(b)),2)
+
+    def test_bulk_chat_unique_candidates_can_be_confirmed_by_payment_numbers(self):
+        self.different_amount_materials();b=self.september_batch();conv=self.conversation(b)
+        with patch('app.conversation.handlers._propose') as propose:
+            H._review_command(Channel(),self.s,conv,self.chat_message('确认配对 1,2,3'))
+            propose.assert_called_once()
+        self.assertEqual(len(RV.selected(b)),3)
+
+    def test_bulk_confirmation_rejects_candidate_after_source_changes(self):
+        b=self.ambiguous_match_materials()
+        doc=self.s.get(M.Document,b.items[0].document_id);doc.amount=200;self.s.commit()
+        with self.assertRaisesRegex(ValueError,'变化'):
+            RV.confirm_matches(self.s,b,[{'payment_seq':1,'trip_seq':3},{'payment_seq':2,'trip_seq':4}])
+        self.assertFalse(RV.selected(b))
+
+    def test_bulk_confirmed_ambiguous_choices_survive_refresh(self):
+        b=self.ambiguous_match_materials()
+        RV.confirm_matches(self.s,b,[{'payment_seq':1,'trip_seq':4},{'payment_seq':2,'trip_seq':3}]);self.s.commit()
+        keys=[b.items[0].evidence.trip_key,b.items[1].evidence.trip_key]
+        B.refresh_review(self.s,b)
+        self.assertEqual(len(RV.selected(b)),2);self.assertFalse(RV.pending(b))
+        self.assertEqual([b.items[0].evidence.trip_key,b.items[1].evidence.trip_key],keys)
+        self.assertEqual(len(b.items),4)
+
+    def test_invalidated_pair_restores_shadow_trip_to_pending(self):
+        pays,_=self.different_amount_materials();b=self.ready(self.september_batch())
+        trip=RV.unpair(self.s,b,1);self.s.commit()
+        RV.pair(self.s,b,1,trip.seq);self.s.commit()
+        pays[0].amount=500;self.s.commit()
+        B.refresh_review(self.s,b)
+        self.assertEqual(b.items[0].evidence.kind,'payment_only')
+        self.assertEqual(b.items[0].evidence.decision,'pending')
+        self.assertEqual(trip.evidence.kind,'trip_only')
+        self.assertEqual(trip.evidence.decision,'pending')
+        self.assertEqual(len(b.items),4)
+
+    def test_bulk_confirmation_requires_refresh_even_if_changed_amount_still_within_limit(self):
+        b=self.ambiguous_match_materials()
+        doc=self.s.get(M.Document,b.items[0].document_id);doc.amount=51;self.s.commit()
+        with self.assertRaisesRegex(ValueError,'变化'):
+            RV.confirm_matches(self.s,b,[{'payment_seq':1,'trip_seq':3},{'payment_seq':2,'trip_seq':4}])
+        self.assertFalse(RV.selected(b))
+        self.assertEqual(MT.trip_match_facts({'amt':100,'time_dt':self.now},self.now,40)['absolute_amount_difference'],60)
+
     def test_dependency_declarations_check(self):
         from scripts.check_deps import ALIAS, third_party_imports
         requirements=Path('requirements.txt').read_text().lower()

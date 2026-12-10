@@ -326,14 +326,29 @@ def _review_notice(channel, session, conv, msg, batch):
     for it in RV.pending(batch):
         ev = it.evidence
         extra = f"，疑似重复原件 {ev.facts['possible_duplicates']}" if ev.facts.get("possible_duplicates") else ""
+        if RV.match_note(ev):
+            extra += " | " + RV.match_note(ev)
         lines.append(f"{it.seq}. {RV.LABELS[ev.kind]} | {it.occurred_at or '时间未知'} | "
                      f"{it.amount if it.amount is not None else '金额未知'} 元 | "
                      f"{ev.facts.get('route') or ev.facts.get('filename') or ''}{extra}")
     for i in range(0, len(lines), 20):
         channel.send_post(msg.chat_id, "材料待核对", lines[i:i+20])
+    options = RV.match_options(batch)
+    option_lines = []
+    for row in options:
+        target = f"行程候选 {row['trip_seq']}" if row["trip_seq"] is not None else "已关联行程"
+        option_lines.append(f"支付候选 {row['payment_seq']} ↔ {target} | "
+            f"支付 {row['payment_amount']:.2f} 元 / 行程 {row['trip_amount']:.2f} 元 | "
+            f"差额 {row['amount_difference']:+.2f} 元，时间相差 {row['time_difference_minutes']:g} 分钟 | {row['route']}")
+    for i in range(0, len(option_lines), 20):
+        channel.send_post(msg.chat_id, "备选组合可批量确认", option_lines[i:i+20])
     channel.send_text(msg.chat_id,
         "请选择纳入、排除或暂缓，例如「核对 1,2 纳入」「核对 3 暂缓」或「核对 全部 纳入」。"
         "只有行程的金额来自行程单，纳入即表示你确认以该金额报销，支付截图仍记为缺失。"
+        "金额不同的关联仅为建议，纳入表示确认双方为同一笔；若不是，说「解除配对 序号」。"
+        "备选按金额绝对差 ≤60 元、时间差 ≤15 分钟筛选，不要求支付金额较高。"
+        "可用「确认配对 1,4,5」批量确认唯一备选，或「批量配对 1-9,4-10」明确选择组合；"
+        "「确认配对 全部」遇到一对多或多对一会要求先选择，不会自动猜。"
         "有歧义时可用「配对 支付序号 行程序号」关联双方；后台批次详情也可操作。")
 
 
@@ -341,7 +356,9 @@ def _review_command(channel, session, conv, msg):
     text = (msg.text or "").strip()
     decision = re.fullmatch(r"核对\s*(全部|[\d,，、\s]+)\s*(纳入|排除|暂缓)", text)
     pairing = re.fullmatch(r"配对\s+(\d+)\s*[,，、 ]\s*(\d+)", text)
-    if not decision and not pairing and text != "核对":
+    unpairing = re.fullmatch(r"解除配对\s+(\d+)", text)
+    bulk_pairing = re.fullmatch(r"(?:确认配对|批量配对)\s*(全部|[\d,，、\s:：-]+)", text)
+    if not decision and not pairing and not unpairing and not bulk_pairing and text != "核对":
         return False
     batch = session.get(M.Batch, conv.batch_id) if conv.batch_id else None
     if not batch:
@@ -354,7 +371,27 @@ def _review_command(channel, session, conv, msg):
             _propose(channel, session, conv, msg, batch)
         return True
     try:
-        if pairing:
+        if bulk_pairing:
+            options = RV.match_options(batch)
+            if bulk_pairing[1] == "全部":
+                choices = [{"payment_seq": row["payment_seq"], "trip_seq": row["trip_seq"]} for row in options]
+            else:
+                choices = []
+                for token in re.split(r"[,，、]", bulk_pairing[1]):
+                    explicit = re.fullmatch(r"\s*(\d+)\s*[-:：]\s*(\d+)\s*", token)
+                    if explicit:
+                        choices.append({"payment_seq": int(explicit[1]), "trip_seq": int(explicit[2])})
+                    elif token.strip().isdigit():
+                        candidates = [row for row in options if row["payment_seq"] == int(token)]
+                        if len(candidates) != 1:
+                            raise ValueError(f"支付候选 {token.strip()} 有多个或没有备选，请用「批量配对 1-9」写明组合")
+                        choices.append({"payment_seq": candidates[0]["payment_seq"], "trip_seq": candidates[0]["trip_seq"]})
+                    else:
+                        raise ValueError("请用「确认配对 1,4,5」或「批量配对 1-9,4-10」")
+            RV.confirm_matches(session, batch, choices)
+        elif unpairing:
+            RV.unpair(session, batch, int(unpairing[1]))
+        elif pairing:
             RV.pair(session, batch, int(pairing[1]), int(pairing[2]))
         else:
             seqs = ([it.seq for it in RV.pending(batch)] if decision[1] == "全部" else

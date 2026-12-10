@@ -341,6 +341,8 @@ def _evidence_note(item):
         notes.append("仅有支付截图，用户已确认纳入；无确定匹配的行程")
     if ev and ev.facts.get("possible_duplicates"):
         notes.append("疑似重复支付，经用户核对后分别纳入")
+    if RV.match_note(ev):
+        notes.append("金额不同的关联经用户确认；" + RV.match_note(ev))
     return "；".join(notes) or None
 
 
@@ -352,9 +354,12 @@ def review_text(batch):
         ev = it.evidence
         if ev:
             row = f"，导出第 {exported[it.seq]} 行" if it.seq in exported else ""
-            lines.append(f"候选 {it.seq}：{decisions[ev.decision]}{row}，{RV.LABELS[ev.kind]}，"
+            decision = (f"已关联候选 {ev.facts['linked_to']}，不重复计费"
+                        if ev.decision == "exclude" and ev.facts.get("linked_to") else decisions[ev.decision])
+            lines.append(f"候选 {it.seq}：{decision}{row}，{RV.evidence_label(ev)}，"
                          f"{it.occurred_at or '时间未知'}，{it.amount if it.amount is not None else '金额未知'} 元，"
-                         f"{ev.facts.get('route') or ev.facts.get('filename') or ''}")
+                         f"{ev.facts.get('route') or ev.facts.get('filename') or ''}"
+                         + ("；" + RV.match_note(ev) if RV.match_note(ev) else ""))
     return "\n".join(lines)
 
 
@@ -362,16 +367,18 @@ def _review_sheet(batch, path):
     from openpyxl import load_workbook
     wb = load_workbook(path)
     ws = wb.create_sheet("材料核对")
-    ws.append(["候选序号", "导出行号", "决定", "材料情况", "时间", "金额", "来源或行程"])
+    ws.append(["候选序号", "导出行号", "决定", "材料情况", "时间", "金额", "来源或行程", "匹配核对说明"])
     exported = {row["candidate_seq"]: row["seq"] for row in _rows(batch)}
     names = {"include": "纳入", "exclude": "排除", "defer": "暂缓", "pending": "待决定"}
     for it in batch.items:
         ev = it.evidence
         if ev:
-            ws.append([it.seq, exported.get(it.seq), names[ev.decision], RV.LABELS[ev.kind], it.occurred_at,
-                       it.amount, ev.facts.get("route") or ev.facts.get("filename")])
-    for col in "ABCDEFG":
-        ws.column_dimensions[col].width = 24 if col != "G" else 50
+            decision = (f"已关联候选 {ev.facts['linked_to']}，不重复计费"
+                        if ev.decision == "exclude" and ev.facts.get("linked_to") else names[ev.decision])
+            ws.append([it.seq, exported.get(it.seq), decision, RV.evidence_label(ev), it.occurred_at,
+                       it.amount, ev.facts.get("route") or ev.facts.get("filename"), RV.match_note(ev)])
+    for col in "ABCDEFGH":
+        ws.column_dimensions[col].width = 50 if col in ("G", "H") else 24
     wb.save(path)
 
 

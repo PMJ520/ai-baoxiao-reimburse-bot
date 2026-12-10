@@ -77,6 +77,8 @@ tpl.env.globals.update(
     voucher_tag=lambda v: _tag({"发票": "ok", "发票+替票": "warn",
                                 "替票": "bad"}.get(v, "mute"), v or "—"),
     batch_editable=lambda status: status in M.B_EDITABLE,
+    match_note=RV.match_note,
+    evidence_label=RV.evidence_label,
 )
 
 
@@ -305,9 +307,11 @@ def batch_detail(request: Request, batch_id: int, saved: int = 0, msg: str = "")
         items = list(b.items)
         total = float(sum(i.amount or 0 for i in RV.selected(b)))
         inv_total = float(sum(i.invoice_amount or 0 for i in RV.selected(b)))
+        match_options = RV.match_options(b)
     return _page("batch_detail.html", request, tab="batches", b=b, items=items,
                  total=total, inv_total=inv_total, categories=CATEGORIES,
                  saved=saved, msg=msg, review_labels=RV.LABELS,
+                 match_options=match_options,
                  decisions={"pending": "待决定", "include": "纳入", "exclude": "排除", "defer": "暂缓"})
 
 
@@ -445,6 +449,47 @@ async def batch_facts(request: Request, batch_id: int):
             s.commit()
         except (ValueError, TypeError, InvalidOperation) as exc:
             return RedirectResponse(f"/admin/batches/{batch_id}?msg={quote(str(exc))}", status_code=302)
+    return RedirectResponse(f"/admin/batches/{batch_id}?saved=1", status_code=302)
+
+
+@router.post("/batches/{batch_id}/items/{seq}/unpair")
+def batch_unpair(request: Request, batch_id: int, seq: int):
+    if not _guard(request):
+        return auth.redirect_login()
+    with SessionLocal() as s:
+        b = s.get(M.Batch, batch_id)
+        if not b:
+            return PlainTextResponse("批次不存在", status_code=404)
+        try:
+            RV.unpair(s, b, seq)
+            s.commit()
+        except ValueError as exc:
+            return PlainTextResponse(str(exc), status_code=409)
+    return RedirectResponse(f"/admin/batches/{batch_id}?saved=1", status_code=302)
+
+
+@router.post("/batches/{batch_id}/matches/confirm")
+async def batch_confirm_matches(request: Request, batch_id: int):
+    if not _guard(request):
+        return auth.redirect_login()
+    import re
+    form = await request.form()
+    with SessionLocal() as s:
+        b = s.get(M.Batch, batch_id)
+        if not b:
+            return PlainTextResponse("批次不存在", status_code=404)
+        try:
+            choices = []
+            for token in form.getlist("combinations"):
+                match = re.fullmatch(r"(\d+):(linked|\d+)", token)
+                if not match:
+                    raise ValueError("无效的备选组合，请刷新后重新选择")
+                choices.append({"payment_seq": int(match[1]),
+                                "trip_seq": None if match[2] == "linked" else int(match[2])})
+            RV.confirm_matches(s, b, choices)
+            s.commit()
+        except ValueError as exc:
+            return PlainTextResponse(str(exc), status_code=409)
     return RedirectResponse(f"/admin/batches/{batch_id}?saved=1", status_code=302)
 
 

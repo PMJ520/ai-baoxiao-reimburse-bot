@@ -6,12 +6,26 @@
 {% if b.status == 'void' %}<div class="panel" style="padding:16px">此草稿已作废，仅供查看。记录和原件保留，材料可以重新整理。</div>
 {% elif batch_editable(b.status) %}<form method="post" action="/admin/batches/{{ b.id }}/void" style="margin-bottom:16px"
   onsubmit="return confirm('确认作废这份草稿？记录和原件保留，材料可重新整理。')"><button type="submit">作废草稿</button></form>{% endif %}
+{% if match_options %}<div class="panel"><div class="hd">备选组合待批量确认</div>
+<p style="padding:12px">金额绝对差 ≤60 元、时间差 ≤15 分钟。支付金额可以高于或低于行程金额。勾选同一笔交易对应的组合后批量确认；同一支付或行程只能选择一次。</p>
+<form method="post" action="/admin/batches/{{ b.id }}/matches/confirm">
+<table><thead><tr><th>选择</th><th>支付候选</th><th>行程候选</th><th>支付金额</th><th>行程金额</th><th>金额绝对差</th><th>时间差</th><th>行程</th></tr></thead><tbody>
+{% for option in match_options %}<tr>
+<td><input type="checkbox" name="combinations" value="{{ option.key }}" aria-label="选择支付 {{ option.payment_seq }} 的组合"></td>
+<td>{{ option.payment_seq }}<br>{{ option.payment_time }}</td>
+<td>{{ option.trip_seq if option.trip_seq is not none else '已关联行程' }}<br>{{ option.trip_time }}</td>
+<td>{{ '%.2f'|format(option.payment_amount) }}</td><td>{{ '%.2f'|format(option.trip_amount) }}</td>
+<td>{{ '%.2f'|format(option.absolute_amount_difference) }}</td><td>{{ option.time_difference_minutes }} 分钟</td><td>{{ option.route }}</td>
+</tr>{% endfor %}</tbody></table>
+<div style="padding:12px"><button type="submit" class="primary">确认所选组合</button></div>
+</form></div>{% endif %}
 <div class="panel"><div class="hd">材料交叉核对</div>
 <p style="padding:12px">请逐笔决定纳入、排除或暂缓。仅有行程时，纳入表示确认以行程单金额报销，支付截图仍记为缺失。候选序号保持不变，导出行号按纳入条目连续编号。</p>
 {% if batch_editable(b.status) %}<form method="post" action="/admin/batches/{{ b.id }}/refresh" style="padding:12px"><button>补传后重新核对</button></form>{% endif %}
 <table><thead><tr><th>候选</th><th>材料情况</th><th>时间</th><th>金额</th><th>来源或行程</th><th>决定</th></tr></thead><tbody>
 {% for it in items %}{% set ev = it.evidence %}<tr>
-<td>{{ it.seq }}</td><td>{{ review_labels.get(ev.kind, ev.kind) if ev else '原有条目' }}
+<td>{{ it.seq }}</td><td>{{ evidence_label(ev) if ev else '原有条目' }}
+{% if match_note(ev) %}<p>{{ match_note(ev) }}</p>{% endif %}
 {% if it.document_id %}<a href="/admin/documents/{{ it.document_id }}">查看支付原件</a>{% endif %}
 {% if ev and ev.itinerary_document_id %}<a href="/admin/documents/{{ ev.itinerary_document_id }}">查看行程单</a>{% endif %}</td>
 <td>{{ it.occurred_at or '待补' }}</td><td>{{ it.amount if it.amount is not none else '待补' }}
@@ -23,11 +37,13 @@
 </form></details>{% endif %}</td>
 <td>{{ (ev.facts.get('route') or ev.facts.get('filename') or '') if ev else '' }}
 {% if ev and ev.facts.get('possible_duplicates') %}疑似重复原件：{{ ev.facts['possible_duplicates'] }}{% endif %}</td>
-<td>{{ decisions.get(ev.decision, ev.decision) if ev else '纳入' }}
+<td>{% if ev and ev.decision == 'exclude' and ev.facts.get('linked_to') %}已关联候选 {{ ev.facts['linked_to'] }}，不重复计费{% else %}{{ decisions.get(ev.decision, ev.decision) if ev else '纳入' }}{% endif %}
 {% if batch_editable(b.status) %}<form method="post" action="/admin/batches/{{ b.id }}/review">
 <input type="hidden" name="seq" value="{{ it.seq }}">
 <button name="decision" value="include">纳入</button><button name="decision" value="exclude">排除</button><button name="decision" value="defer">暂缓</button>
-</form>{% endif %}</td></tr>{% endfor %}</tbody></table>
+</form>{% endif %}
+{% if batch_editable(b.status) and it.document_id and ev and ev.trip_key %}
+<form method="post" action="/admin/batches/{{ b.id }}/items/{{ it.seq }}/unpair"><button>不是同一笔，解除配对</button></form>{% endif %}</td></tr>{% endfor %}</tbody></table>
 {% if batch_editable(b.status) %}<form method="post" action="/admin/batches/{{ b.id }}/pair" style="padding:12px">
 将支付候选 <input name="payment_seq" type="number" min="1" required style="width:80px"> 与行程候选
 <input name="trip_seq" type="number" min="1" required style="width:80px"> 确认为同一笔 <button>配对</button>

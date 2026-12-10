@@ -7,6 +7,7 @@
 这种配不上——刻意不猜，留给对话环节向用户确认。
 """
 from datetime import timedelta
+from decimal import Decimal
 
 TOL = 0.01          # 金额比较容差
 GAP_UNPAID = "payment_without_invoice"
@@ -147,7 +148,9 @@ def match_by_document(payments, trips, window_min=30):
             if p.get("trip") and t.get("trip_key") and p["trip"]["trip_key"] != t["trip_key"]:
                 continue
             gap = (tt - pt).total_seconds() / 60
-            if abs(gap) <= window_min and _amt(p) + TOL >= float(t["amt"]):
+            linked = bool(p.get("trip") and t.get("trip_key") and
+                          p["trip"]["trip_key"] == t["trip_key"])
+            if abs(gap) <= window_min and (linked or _amt(p) + TOL >= float(t["amt"])):
                 cands.append(p)
         if not cands:
             continue
@@ -219,7 +222,8 @@ def plan_allocation(payments, unmatched_invoices, itineraries):
         hit = match_by_document([p for p in payments if p["id"] not in used_payments],
                                 src["rows"])
         used_payments.update(hit)
-        shares = {pid: t["amt"] for pid, t in hit.items()}
+        by_id = {p["id"]: p for p in payments}
+        shares = {pid: min(float(t["amt"]), _amt(by_id[pid])) for pid, t in hit.items()}
         plans.append({"invoice": inv, "source_doc_id": src["doc_id"],
                       "shares": shares, "matched": len(shares),
                       "expected": len(src["rows"])})
@@ -229,6 +233,37 @@ def plan_allocation(payments, unmatched_invoices, itineraries):
 # ---- 行程单 → 支付记录的回填 ----
 
 TRIP_WINDOW_MIN = 30      # 下单与支付之间的时间差，超过这个数不认为是同一趟
+DIFFERENT_AMOUNT_WINDOW_MIN = 15
+MAX_TRIP_AMOUNT_DIFFERENCE = Decimal("60.00")
+
+
+def different_amount_candidates(rows, when, amount):
+    """差额关联只是待确认候选；不覆盖等额匹配，也不推断差额的原因。"""
+    if when is None or amount is None:
+        return []
+    paid = Decimal(str(amount))
+    if not paid.is_finite() or paid < 0:
+        return []
+    hits = []
+    for row in rows:
+        time, fare = row.get("time_dt"), row.get("amt")
+        if time is None or fare is None:
+            continue
+        fare = Decimal(str(fare))
+        if not fare.is_finite() or fare < 0 or abs(paid - fare) > MAX_TRIP_AMOUNT_DIFFERENCE:
+            continue
+        if abs((time - when).total_seconds()) <= DIFFERENT_AMOUNT_WINDOW_MIN * 60:
+            hits.append(row)
+    return hits
+
+
+def trip_match_facts(trip, when, amount):
+    """两份原件的金额与时间各自保留，供核对和导出追溯。"""
+    return {"payment_amount": float(amount), "trip_amount": float(trip["amt"]),
+            "payment_time": when.isoformat(), "trip_time": trip["time_dt"].isoformat(),
+            "amount_difference": float((Decimal(str(amount)) - Decimal(str(trip["amt"]))).quantize(Decimal(".01"))),
+            "absolute_amount_difference": float(abs(Decimal(str(amount)) - Decimal(str(trip["amt"])))),
+            "time_difference_minutes": round(abs((trip["time_dt"] - when).total_seconds()) / 60, 2)}
 
 
 def find_trip(rows, when, amount):

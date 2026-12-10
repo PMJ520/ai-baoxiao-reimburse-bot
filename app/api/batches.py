@@ -80,6 +80,7 @@ def get_batch(batch_id: int, session=Db):
         "id": b.id, "status": b.status, "title": b.title,
         "period": [b.period_start, b.period_end],
         "requester": b.requester, "handler": b.handler, "company": b.company,
+        "match_options": RV.match_options(b),
         "items": [{"seq": i.seq, "occurred_at": i.occurred_at,
                    "amount": float(i.amount) if i.amount is not None else None,
                    "invoice_amount": float(i.invoice_amount)
@@ -191,6 +192,28 @@ class PairBody(BaseModel):
     trip_seq: int
 
 
+class MatchChoice(BaseModel):
+    payment_seq: int
+    trip_seq: int | None = None
+
+
+class ConfirmMatchesBody(BaseModel):
+    pairs: list[MatchChoice] = Field(min_length=1)
+
+
+@router.post("/{batch_id}/matches/confirm", dependencies=[Auth])
+def confirm_match_choices(batch_id: int, body: ConfirmMatchesBody, session=Db):
+    b = session.get(M.Batch, batch_id)
+    if not b:
+        raise HTTPException(404, "批次不存在")
+    try:
+        count = RV.confirm_matches(session, b, [row.model_dump() for row in body.pairs])
+        session.commit()
+    except ValueError as exc:
+        raise HTTPException(409, str(exc))
+    return {"confirmed": count, "pending": len(RV.pending(b))}
+
+
 @router.post("/{batch_id}/pair", dependencies=[Auth])
 def pair_items(batch_id: int, body: PairBody, session=Db):
     b = session.get(M.Batch, batch_id)
@@ -227,3 +250,16 @@ def void_batch(batch_id: int, session=Db):
     except ValueError as exc:
         raise HTTPException(409, str(exc))
     return {"id": b.id, "status": b.status}
+
+
+@router.post("/{batch_id}/items/{seq}/unpair", dependencies=[Auth])
+def unpair_item(batch_id: int, seq: int, session=Db):
+    b = session.get(M.Batch, batch_id)
+    if not b:
+        raise HTTPException(404, "批次不存在")
+    try:
+        trip = RV.unpair(session, b, seq)
+        session.commit()
+    except ValueError as exc:
+        raise HTTPException(409, str(exc))
+    return {"ok": True, "payment_seq": seq, "trip_seq": trip.seq}
