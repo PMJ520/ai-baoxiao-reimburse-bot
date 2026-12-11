@@ -29,6 +29,7 @@ HELP = [
     "· 随时把发票、支付截图发给我，我会当场识别并记下来",
     "· 需要出表时说一句「整理 7-8 月报销」",
     "· 想看进度说「到哪了」，想重来说「取消」",
+    "· 订单冲突会先文字对照；需要原件可说「查看复核原件」或「重发复核文件」",
     "",
     "发单据的方式：",
     "· 图片和 PDF 都行，一次选中多个一起发也可以",
@@ -244,6 +245,13 @@ def _on_text(channel, session, conv, msg):
     # 群里发不了文件的平台，顺带把人引到单聊。只补提示、不拦截——
     # 群里该能用的指令仍旧照常执行
     _nudge_to_p2p(channel, session, conv, msg)
+    if re.fullmatch(r"(?:请)?(?:重发|发送|发一下|查看)(?:订单)?(?:冲突|复核)(?:原件|文件)[。！!]?"
+                    r"|(?:请)?把(?:订单)?(?:冲突|复核)(?:原件|文件)(?:发给我|发我|发一下)[。！!]?", (msg.text or '').strip()):
+        batch = session.get(M.Batch, conv.batch_id) if conv.batch_id else None
+        if not batch:
+            return channel.send_text(msg.chat_id, '当前没有进行中的批次，无法确定需要复核的原件。')
+        channel.send_post(msg.chat_id, '订单冲突复核', _output_status_lines(session, batch))
+        return _send_conflict_files(channel, session, conv, msg, batch, force=True)
     if _review_command(channel, session, conv, msg):
         return
     cmd = S.command_for(msg.text, conv.state)
@@ -472,10 +480,96 @@ def _status(channel, session, conv, msg):
     if conv.state == S.IDLE or not conv.batch_id:
         return channel.send_text(msg.chat_id, "当前没有进行中的整理。")
     b = session.get(M.Batch, conv.batch_id)
-    return channel.send_text(
+    channel.send_text(
         msg.chat_id,
         f"批次 {b.title}：候选 {len(b.items)} 笔，纳入 {len(RV.selected(b))} 笔，"
-        f"待决定 {len(RV.pending(b))} 笔，状态 {b.status}。")
+        f"待决定 {len(RV.pending(b))} 笔，状态 {b.status}。\n" + '\n'.join(_output_status_lines(session, b)))
+
+
+def _output_status_lines(session, batch):
+    from ..services.export_status import report
+    state = report(session, batch)
+    lines = [f"通用表：{state['label']}。"]
+    if state['status'] in ('blocked', 'failed'):
+        lines.append('上次生成请求已结束，不会后台自动继续；处理原因后回复「确认」重试。')
+        lines.extend('上次原因：' + error for error in state['errors'][:5])
+        if len(state['errors']) > 5:
+            lines.append(f"另有 {len(state['errors']) - 5} 处，完整原因见后台批次详情。")
+    conflicts = RV.order_conflicts(session, batch)
+    for conflict in conflicts:
+        lines.extend(_conflict_text(conflict))
+        lines.append(f"请在后台打开副文件 #{conflict['duplicate_id']} 的文件详情，检查金额、消费时间和订单号，"
+                     '订正识别或确认「同一交易／不同交易」；复核后回复「确认」重试。')
+    if conflicts:
+        lines.append('以上为已识别数据的文字对照；需要查看原件请回复「查看复核原件」或「重发复核文件」。')
+    return lines
+
+
+def _conflict_text(conflict):
+    """先逐字段比较已识别数据，未知值明确标注，原件按需获取。"""
+    from decimal import Decimal
+    a, b = conflict['canonical_amount'], conflict['duplicate_amount']
+    money = lambda value: f'{value:.2f} 元' if value is not None else '未识别'
+    diff = f"，差额（副件－主件）{Decimal(str(b)) - Decimal(str(a)):+.2f} 元" if a is not None and b is not None else '，差额未知'
+    first_time, second_time = conflict['canonical_time'], conflict['duplicate_time']
+    when = lambda value: value.strftime('%Y-%m-%d %H:%M:%S') if value else '未识别'
+    time_diff = f"，相差 {abs((second_time - first_time).total_seconds()):g} 秒" if first_time and second_time else '，时间差未知'
+    lines = [f"候选 {conflict['seq']} 的同订单原件待复核：主文件 #{conflict['canonical_id']}；副文件 #{conflict['duplicate_id']}。",
+             f"金额：主件 {money(a)}；副件 {money(b)}{diff}。",
+             f"消费时间：主件 {when(first_time)}；副件 {when(second_time)}{time_diff}。"]
+    for key, label in [('order_no', '订单号'), ('platform', '支付平台'),
+                       ('order_type', '编号类型'), ('merchant', '商户')]:
+        lines.append(f"{label}：主件 {conflict.get('canonical_' + key) or '未识别'}；"
+                     f"副件 {conflict.get('duplicate_' + key) or '未识别'}。")
+    lines.append('需复核原因：' + '、'.join(conflict['reasons']) + '。')
+    return lines
+
+
+def _send_conflict_files(channel, session, conv, msg, batch, *, force=False):
+    """发送服务器保存的原件，成功后按会话记忆；失败的文件允许下次重试。"""
+    from pathlib import Path
+    from .. import storage
+
+    conflicts = RV.order_conflicts(session, batch)
+    if not conflicts:
+        if force:
+            channel.send_text(msg.chat_id, '当前批次没有待复核的订单冲突原件。')
+        return
+    sent_ids = set((conv.context or {}).get('conflict_files_sent') or [])
+    seen, delivered, failures = set(), set(), []
+    for conflict in conflicts:
+        for role, key in (('主文件', 'canonical_id'), ('冲突副件', 'duplicate_id')):
+            doc_id = conflict[key]
+            if doc_id in seen or (not force and doc_id in sent_ids):
+                continue
+            seen.add(doc_id)
+            doc = session.get(M.Document, doc_id)
+            if not doc or not storage.abs_path(doc.rel_path).is_file():
+                failures.append(f'文件 #{doc_id} 的服务器原件缺失，无法发送，请从原上传记录补传')
+                continue
+            # 只修改发送时的显示名称；读取和发送的始终是未改动的原件。
+            filename = f"候选{conflict['seq']}_{role}_文件{doc_id}{Path(doc.filename).suffix}"
+            try:
+                if channel.send_file(msg.chat_id, str(storage.abs_path(doc.rel_path)), filename) is False:
+                    raise RuntimeError('平台未确认发送成功')
+                delivered.add(doc_id)
+            except Exception:
+                log.exception('复核原件发送失败，文件 #%s', doc_id)
+                failures.append(f'文件 #{doc_id} {doc.filename} 发送失败，可在后台「文件」按此 ID 查看或下载')
+    if delivered:
+        # 发送期间用户可能取消批次；不把旧会话上下文写回已结束的会话。
+        session.refresh(conv, ['batch_id', 'context'])
+        if conv.batch_id == batch.id:
+            conv.context = {**(conv.context or {}),
+                            'conflict_files_sent': sorted(sent_ids | delivered)}
+            session.commit()
+        channel.send_text(msg.chat_id, f'已发送 {len(delivered)} 份复核原件，文件名标有候选序号、主文件或冲突副件。'
+                          '请对照后在后台副文件详情复核；原件和冲突决定均保留。')
+    elif not seen and not failures:
+        channel.send_text(msg.chat_id, '复核原件已在本对话发送过，需要再次获取请回复「重发复核文件」。')
+    if failures:
+        channel.send_text(msg.chat_id, '部分复核原件未能发送：\n' + '\n'.join(failures) +
+                          '\n处理后回复「重发复核文件」重试；不会自动解除订单冲突。')
 
 
 def _seqs(seqs):
@@ -536,7 +630,7 @@ def _answer_batch_question(channel, session, conv, msg):
         from ..services.material_check import for_batch, lines as check_lines
         check = for_batch(session, batch)
         if check:
-            lines.extend(check_lines(check))
+            lines = check_lines(check) + _output_status_lines(session, batch) + lines
         lines.append("报销表填写情况（与材料缺失分开）：")
     gaps = _field_gaps(batch)
     if not RV.selected(batch):
@@ -923,17 +1017,30 @@ def _export(channel, session, conv, msg):
     b = session.get(M.Batch, conv.batch_id) if conv.batch_id else None
     if not b:
         return channel.send_text(msg.chat_id, "当前没有可出表的批次。")
-    channel.send_text(msg.chat_id, "正在生成通用数据表…")
+    channel.send_text(msg.chat_id, "正在检查出表条件并生成通用数据表…")
     try:
         sheet = EX.build_datasheet(session, b)
         summary = EX.category_summary(b)
     except Exception as e:
         log.exception("出数据表失败")
-        return channel.send_text(msg.chat_id, f"生成数据表时出错：{e}")
+        channel.send_post(msg.chat_id, '通用数据表未生成，本次请求已停止',
+                          [f"原因：{e}", *_output_status_lines(session, b)])
+        return
 
-    channel.send_file(msg.chat_id, sheet, "报销明细表.xlsx")
-    channel.send_post(msg.chat_id, "通用数据表已生成，请核对",
-                      _summary_lines(summary))
+    from ..services.export_status import record
+    try:
+        if channel.send_file(msg.chat_id, sheet, "报销明细表.xlsx") is False:
+            raise RuntimeError('平台未确认文件发送成功，请检查机器人权限或平台日志')
+        if channel.send_post(msg.chat_id, "通用数据表已生成，请核对",
+                             _summary_lines(summary)) is False:
+            raise RuntimeError('文件已发送，但平台未确认核对消息发送成功')
+    except Exception as exc:
+        log.exception('通用表已生成，但发送失败')
+        record(session, b.id, 'delivery_failed', [str(exc)])
+        session.commit()
+        return channel.send_text(msg.chat_id, '通用数据表已生成，但发送失败。可到后台批次详情下载；回复「确认」可重试发送。')
+    record(session, b.id, 'delivered')
+    session.commit()
     # 整理这段任务到此为止，历史作废；出台账是另一件事，上下文重新开始
     S.clear_history(session, conv)
     S.transition(session, conv, S.SHEET_REVIEW, awaiting=None)

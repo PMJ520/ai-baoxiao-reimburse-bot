@@ -4,6 +4,7 @@
 服务端渲染，不上前端框架——内部工具，信息密度和可维护性比交互花哨重要。
 """
 import json
+import logging
 import os
 import platform
 import tempfile
@@ -25,6 +26,7 @@ from ..services import dedup
 from ..services.enrich import CATEGORIES
 from . import auth
 
+log = logging.getLogger(__name__)
 router = APIRouter(prefix="/admin", tags=["admin"])
 tpl = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 
@@ -284,11 +286,13 @@ def batches(request: Request):
         return auth.redirect_login()
     with SessionLocal() as s:
         rows = []
+        from ..services.export_status import report
         for b in s.scalars(select(M.Batch).order_by(M.Batch.id.desc())):
             rows.append({
                 "id": b.id, "title": b.title, "status": b.status,
                 "requester": b.requester, "company": b.company,
                 "ledger_path": b.ledger_path, "n": len(RV.selected(b)),
+                "datasheet_export": report(s, b),
                 "total": float(sum(i.amount or 0 for i in RV.selected(b))),
             })
     return _page("batches.html", request, tab="batches", batches=rows)
@@ -310,11 +314,50 @@ def batch_detail(request: Request, batch_id: int, saved: int = 0, msg: str = "")
         match_options = RV.match_options(b)
         from ..services.material_check import for_batch
         invoice_check = for_batch(s, b)
+        from ..services.export_status import report
+        datasheet_export = report(s, b)
+        order_conflicts = RV.order_conflicts(s, b)
     return _page("batch_detail.html", request, tab="batches", b=b, items=items,
                  total=total, inv_total=inv_total, categories=CATEGORIES,
                  saved=saved, msg=msg, review_labels=RV.LABELS,
                  match_options=match_options, invoice_check=invoice_check,
+                 datasheet_export=datasheet_export, order_conflicts=order_conflicts,
                  decisions={"pending": "待决定", "include": "纳入", "exclude": "排除", "defer": "暂缓"})
+
+
+@router.get("/batches/{batch_id}/datasheet")
+def batch_datasheet(request: Request, batch_id: int):
+    if not _guard(request):
+        return auth.redirect_login()
+    from fastapi.responses import FileResponse
+    from ..services.export_status import report
+    with SessionLocal() as session:
+        batch = session.get(M.Batch, batch_id)
+        if not batch or not report(session, batch)['available']:
+            return PlainTextResponse('没有可下载的当前通用表，请先处理出表问题并重新生成。', status_code=404)
+        path = batch.datasheet_path
+    return FileResponse(path, filename='报销明细表.xlsx')
+
+
+@router.post("/batches/{batch_id}/datasheet")
+def batch_generate_datasheet(request: Request, batch_id: int):
+    if not _guard(request):
+        return auth.redirect_login()
+    from ..services.export import build_datasheet
+    with SessionLocal() as session:
+        batch = session.get(M.Batch, batch_id)
+        if not batch:
+            return PlainTextResponse('批次不存在', status_code=404)
+        if batch.status not in M.B_EDITABLE:
+            return PlainTextResponse('已完成或已作废批次不能重新生成通用表。', status_code=409)
+        try:
+            build_datasheet(session, batch)
+        except ValueError:
+            return RedirectResponse(f'/admin/batches/{batch_id}', status_code=302)
+        except Exception:
+            log.exception('后台生成通用表失败')
+            return RedirectResponse(f'/admin/batches/{batch_id}', status_code=302)
+    return RedirectResponse(f'/admin/batches/{batch_id}?saved=1', status_code=302)
 
 
 @router.post("/batches/{batch_id}/people")

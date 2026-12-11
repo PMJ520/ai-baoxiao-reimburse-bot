@@ -7,6 +7,18 @@
 {% if b.status == 'void' %}<div class="panel" style="padding:16px">此草稿已作废，仅供查看。记录和原件保留，材料可以重新整理。</div>
 {% elif batch_editable(b.status) %}<form method="post" action="/admin/batches/{{ b.id }}/void" style="margin-bottom:16px"
   onsubmit="return confirm('确认作废这份草稿？记录和原件保留，材料可重新整理。')"><button type="submit">作废草稿</button></form>{% endif %}
+<div class="panel"><div class="hd">通用表生成结果</div><div style="padding:12px">
+<p>{{ datasheet_export.label }}{% if datasheet_export.updated_at %}（最近请求：{{ datasheet_export.updated_at }}）{% endif %}。通用表与最终台账分开生成，通用表完成不表示已经报销。</p>
+{% if datasheet_export.status in ('blocked', 'failed') %}<p>上次请求已结束，不会后台自动继续。请处理以下问题后，点击重新生成或在聊天里回复「确认」。</p>{% endif %}
+{% for error in datasheet_export.errors %}<p>{{ error }}</p>{% endfor %}
+{% if datasheet_export.available %}<a href="/admin/batches/{{ b.id }}/datasheet">下载通用数据表</a>{% endif %}
+{% if batch_editable(b.status) %}<form method="post" action="/admin/batches/{{ b.id }}/datasheet"><button>重新生成通用表</button></form>{% endif %}
+</div></div>
+{% if order_conflicts %}<div class="panel"><div class="hd">订单冲突阻止出表</div><div style="padding:12px">
+{% for conflict in order_conflicts %}<p>候选 {{ conflict.seq }}：
+<a href="/admin/documents/{{ conflict.canonical_id }}">主文件 #{{ conflict.canonical_id }} {{ conflict.canonical_filename }}</a>（{{ conflict.canonical_amount }} 元，{{ conflict.canonical_time }}）与
+<a href="{{ conflict.review_url }}">副文件 #{{ conflict.duplicate_id }} {{ conflict.duplicate_filename }}</a>（{{ conflict.duplicate_amount }} 元，{{ conflict.duplicate_time }}）。需复核原因：{{ conflict.reasons|join('、') }}。</p>{% endfor %}
+<p>请在副文件详情检查金额、消费时间和订单号，订正识别或确认同一交易／不同交易后，重新生成。不会自动忽略冲突。</p></div></div>{% endif %}
 {% if match_options %}<div class="panel"><div class="hd">备选组合待批量确认</div>
 <p style="padding:12px">金额绝对差 ≤60 元、时间差 ≤15 分钟。支付金额可以高于或低于行程金额。勾选同一笔交易对应的组合后批量确认；同一支付或行程只能选择一次。</p>
 <form method="post" action="/admin/batches/{{ b.id }}/matches/confirm">
@@ -56,8 +68,15 @@
   <div class="stat"><div class="n money">{{ '%.2f'|format(total - inv_total) }}</div><div class="k">需替票</div></div>
   <div class="stat"><div class="n">{{ batch_tag(b.status)|safe }}</div><div class="k">状态</div></div>
 </div>
-{% if invoice_check %}<div class="panel"><div class="hd">发票金额去向（当前资料库）</div>
-<p style="padding:12px">票面合计 {{ '%.2f'|format(invoice_check.invoice_pool_total) }} 元，剩余可用 {{ '%.2f'|format(invoice_check.invoice_available_total) }} 元；本批已纳入发票覆盖 {{ '%.2f'|format(invoice_check.invoice_included) }} 元，尚未纳入本批 {{ '%.2f'|format(invoice_check.invoice_not_included) }} 元。<br>
+{% if invoice_check %}<div class="panel"><div class="hd">费用缺票金额</div><div style="padding:12px">
+<p>已纳入费用 {{ '%.2f'|format(invoice_check.included_total) }} 元（支付截图 {{ '%.2f'|format(invoice_check.included_payment_total) }} 元，仅行程 {{ '%.2f'|format(invoice_check.included_trip_total) }} 元），已关联发票覆盖 {{ '%.2f'|format(invoice_check.expense_invoice_covered) }} 元，<strong>费用缺票金额 {{ '%.2f'|format(invoice_check.invoice_gap_total) }} 元</strong>，共 {{ invoice_check.invoice_gap_rows|length }} 笔。</p>
+<p>本批支付截图候选合计 {{ '%.2f'|format(invoice_check.payment_candidate_total) }} 元；其中暂缓 {{ '%.2f'|format(invoice_check.deferred_payment_total) }} 元、排除 {{ '%.2f'|format(invoice_check.excluded_payment_total) }} 元，不计入本批费用缺口。</p>
+{% if invoice_check.invoice_shortage_lower_bound %}<p>即使当前可用发票均适用，票面仍至少不足 {{ '%.2f'|format(invoice_check.invoice_shortage_lower_bound) }} 元。</p>{% endif %}
+{% if invoice_check.unknown_expense_count %}<p>另有 {{ invoice_check.unknown_expense_count }} 笔纳入费用金额未识别；上述数字只含已知金额，不能核账通过。</p>{% endif %}</div>
+<table><thead><tr><th>候选</th><th>来源</th><th>费用金额</th><th>发票覆盖</th><th>缺票金额</th></tr></thead><tbody>
+{% for gap in invoice_check.invoice_gap_rows %}<tr><td>{{ gap.seq }}</td><td>{{ gap.filename }}</td><td>{{ '%.2f'|format(gap.amount) }}</td><td>{{ '%.2f'|format(gap.covered) }}</td><td>{{ '%.2f'|format(gap.gap) }}</td></tr>{% endfor %}</tbody></table></div>
+<div class="panel"><div class="hd">发票金额去向（当前资料库）</div>
+<p style="padding:12px">票面合计 {{ '%.2f'|format(invoice_check.invoice_pool_total) }} 元，剩余可用 {{ '%.2f'|format(invoice_check.invoice_available_total) }} 元；尚未分配给本批的发票余额 {{ '%.2f'|format(invoice_check.invoice_not_included) }} 元。此余额不是费用缺票金额。<br>
 待确认支付记录 {{ '%.2f'|format(invoice_check.pending_payment_total) }} 元，仅行程记录 {{ '%.2f'|format(invoice_check.pending_trip_total) }} 元（歧义行程不重复累加）。<br>
 {{ invoice_check.scope_note }}{% if invoice_check.unknown_invoice_count %}<br>另有 {{ invoice_check.unknown_invoice_count }} 张发票金额未识别，请订正后重新核对。{% endif %}</p>
 <table><thead><tr><th>发票原件</th><th>票面金额</th><th>剩余可用</th><th>本批已纳入</th><th>待确认关联</th><th>未分配给纳入或待确认费用</th></tr></thead><tbody>

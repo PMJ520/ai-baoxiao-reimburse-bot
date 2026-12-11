@@ -295,6 +295,49 @@ def resources(session, item):
     return keys
 
 
+def order_conflicts(session, batch):
+    """既在出表前也在材料查询中展示；两份原件都给出，复核重复副件。"""
+    rows = []
+    for item in selected(batch):
+        if not item.document_id:
+            continue
+        root = dedup.canonical_id(session, item.document_id)
+        canonical = session.get(M.Document, root)
+        for link in dedup.problems(session, root):
+            duplicate = session.get(M.Document, link.document_id)
+            if not duplicate:
+                continue
+            reasons = []
+            if canonical.amount is None or duplicate.amount is None:
+                reasons.append('金额未识别')
+            elif canonical.amount != duplicate.amount:
+                reasons.append('金额不同')
+            if not canonical.occurred_at or not duplicate.occurred_at:
+                reasons.append('消费时间未识别')
+            elif canonical.occurred_at != duplicate.occurred_at:
+                reasons.append('消费时间不同')
+            keys = [dedup.order_key(doc) or '' for doc in (canonical, duplicate)]
+            if keys[0] != keys[1] or any(not key or any(marker in key for marker in
+                    (':unknown:', ':legacy:', ':unlabeled:')) for key in keys):
+                reasons.append('支付平台或订单编号类型不明确')
+            rows.append({'seq': item.seq, 'canonical_id': root,
+                         'duplicate_id': duplicate.id,
+                         'canonical_amount': float(canonical.amount) if canonical.amount is not None else None,
+                         'duplicate_amount': float(duplicate.amount) if duplicate.amount is not None else None,
+                         'canonical_time': canonical.occurred_at, 'duplicate_time': duplicate.occurred_at,
+                         'canonical_order_no': (canonical.parsed or {}).get('order_no'),
+                         'duplicate_order_no': (duplicate.parsed or {}).get('order_no'),
+                         'canonical_platform': (canonical.parsed or {}).get('payment_platform'),
+                         'duplicate_platform': (duplicate.parsed or {}).get('payment_platform'),
+                         'canonical_order_type': (canonical.parsed or {}).get('order_type'),
+                         'duplicate_order_type': (duplicate.parsed or {}).get('order_type'),
+                         'canonical_merchant': canonical.merchant, 'duplicate_merchant': duplicate.merchant,
+                         'canonical_filename': canonical.filename, 'duplicate_filename': duplicate.filename,
+                         'reasons': reasons or ['订单关系需要人工确认'],
+                         'review_url': f'/admin/documents/{duplicate.id}'})
+    return rows
+
+
 def validate(session, batch, *, people=False):
     if batch.status == M.B_VOID:
         return ["该草稿已作废，不能出表，请重新整理材料"]

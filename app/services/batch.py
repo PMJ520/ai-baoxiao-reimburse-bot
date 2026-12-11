@@ -211,8 +211,8 @@ def reconcile(session, start: datetime, end: datetime, *, rejected_pairs=(), con
     gaps += alloc_gaps
     payment_rows = [c for c in candidates if isinstance(c["id"], int)]
     from .material_check import summarize as material_summary
-    invoice_check = material_summary(invs, [{**c, "document_id": c["id"] if isinstance(c["id"], int) else None}
-                                            for c in candidates])
+    invoice_check = material_summary(invs, [{**c, 'seq': seq, "document_id": c["id"] if isinstance(c["id"], int) else None}
+                                            for seq, c in enumerate(candidates, 1)])
     return {"period": [start, end], "payments": payment_rows, "candidates": candidates,
             "invoice_check": invoice_check,
             "invoices": invs, "allocations": checks, "gaps": gaps,

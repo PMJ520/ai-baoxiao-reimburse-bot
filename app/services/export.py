@@ -239,7 +239,8 @@ def _build_datasheet(session, batch: M.Batch):
     """
     errors = RV.validate(session, batch)
     if errors:
-        raise ValueError("；".join(errors))
+        from .export_status import ExportBlocked
+        raise ExportBlocked(errors)
     rows, _cfg, out_dir, cache = _prepare(batch)
     images = _images(rows, str(cache))
     sheet = out_dir / "报销明细表.xlsx"
@@ -247,18 +248,32 @@ def _build_datasheet(session, batch: M.Batch):
     DS.build(_datasheet_rows(rows), images, st, str(sheet), cache_dir=str(cache))
     _review_sheet(batch, sheet)
     batch.datasheet_path = str(sheet)
+    batch.status = M.B_READY
+    from .export_status import record
+    record(session, batch.id, 'generated')
     session.commit()
     return str(sheet)
 
 
 def build_datasheet(session, batch: M.Batch):
     with _EXPORT_LOCK:
+        batch_id = batch.id
         try:
             lock_batch(session, batch)
             RV.ensure_editable(batch)
             return _build_datasheet(session, batch)
-        except Exception:
+        except Exception as exc:
             session.rollback()
+            from .export_status import ExportBlocked, record
+            try:
+                current = session.get(M.Batch, batch_id, populate_existing=True)
+                if current and current.status in M.B_EDITABLE:
+                    record(session, batch_id, 'blocked' if isinstance(exc, ExportBlocked) else 'failed',
+                           exc.errors if isinstance(exc, ExportBlocked) else [str(exc)])
+                    session.commit()
+            except Exception:
+                session.rollback()
+                log.exception('保存通用表生成失败记录时出错')
             raise
 
 

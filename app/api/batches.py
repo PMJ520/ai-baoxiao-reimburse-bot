@@ -80,10 +80,13 @@ def get_batch(batch_id: int, session=Db):
         raise HTTPException(404, "批次不存在")
     B.ensure_review(session, b)
     from ..services.material_check import for_batch
+    from ..services.export_status import report
     return {
         "id": b.id, "status": b.status, "title": b.title,
         "period": [b.period_start, b.period_end],
         "invoice_check": for_batch(session, b),
+        "datasheet_export": report(session, b),
+        "order_conflicts": RV.order_conflicts(session, b),
         "requester": b.requester, "handler": b.handler, "company": b.company,
         "match_options": RV.match_options(b),
         "items": [{"seq": i.seq, "occurred_at": i.occurred_at,

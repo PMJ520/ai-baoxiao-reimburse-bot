@@ -374,6 +374,352 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(a.status,M.ST_USED)
         self.assertEqual(b.status,M.ST_USED)
 
+    def test_datasheet_order_conflict_is_persisted_reported_and_retryable(self):
+        from app.services.export_status import report
+        parsed={'order_no':'CONFLICT-123','order_type':'订单号','payment_platform':'alipay'}
+        canonical=self.document(10,parsed=parsed);duplicate=self.document(11,parsed=parsed)
+        b=self.ready(self.batch());conv=self.conversation(b);channel=Channel()
+        S.transition(self.s,conv,S.CONFIRMING,awaiting='confirm')
+        H._export(channel,self.s,conv,self.chat_message('确认'))
+        self.assertIn('本次请求已停止',str(channel.messages))
+        self.assertIn(f'副文件 #{duplicate.id}',str(channel.messages))
+        self.assertIn('不会后台自动继续',str(channel.messages))
+        self.assertNotEqual(conv.state,S.SHEET_REVIEW)
+        self.assertFalse(b.datasheet_path)
+        with DB.SessionLocal() as other:
+            state=report(other,other.get(M.Batch,b.id))
+            self.assertEqual(state['status'],'blocked')
+            self.assertFalse(state['available'])
+            self.assertIn('冲突原件',str(state['errors']))
+        client=TestClient(app);client.cookies.set(auth.COOKIE,auth.make_token('admin'))
+        page=client.get(f'/admin/batches/{b.id}').text
+        self.assertIn('生成被阻止，待复核',page)
+        self.assertIn(f'href="/admin/documents/{canonical.id}"',page)
+        self.assertIn(f'href="/admin/documents/{duplicate.id}"',page)
+        self.assertIn('生成被阻止',client.get('/admin/batches').text)
+        dedup.resolve(self.s,duplicate.id,'same')
+        H._export(channel,self.s,conv,self.chat_message('确认'))
+        self.assertEqual(report(self.s,b)['status'],'delivered')
+        self.assertEqual(conv.state,S.SHEET_REVIEW)
+        self.assertEqual(b.status,M.B_READY)
+        self.assertNotEqual(canonical.status,M.ST_USED)
+        self.assertEqual(list(self.s.scalars(select(M.ReimbursementClaim))),[])
+
+    def test_material_query_reports_order_conflict_before_first_export(self):
+        parsed={'order_no':'CONFLICT-123','order_type':'订单号','payment_platform':'alipay'}
+        original=self.document(10,parsed=parsed);duplicate=self.document(11,parsed=parsed)
+        b=self.ready(self.batch());conv=self.conversation(b);channel=Channel()
+        with patch('app.services.llm.get_client',side_effect=AssertionError('no model')):
+            H._on_text(channel,self.s,conv,self.chat_message('检查下我还缺少材料吗？'))
+        text=str(channel.messages)
+        self.assertIn('同订单原件待复核',text)
+        self.assertIn('金额不同',text)
+        self.assertIn(f'主文件 #{original.id}',text)
+        self.assertIn(f'副文件 #{duplicate.id}',text)
+        self.assertFalse(self.s.get(M.PaymentDuplicate,duplicate.id).confirmed)
+
+    def test_datasheet_render_failure_and_retry_have_distinct_persisted_results(self):
+        from app.services.export_status import report
+        self.document(10);b=self.ready(self.batch())
+        with patch('app.pipeline.datasheet.build',side_effect=RuntimeError('render fixture failure')):
+            with self.assertRaisesRegex(RuntimeError,'render fixture failure'):
+                EX.build_datasheet(self.s,b)
+        self.assertEqual(report(self.s,b)['status'],'failed')
+        self.assertFalse(report(self.s,b)['available'])
+        self.assertFalse(b.datasheet_path)
+        self.assertEqual(b.status,M.B_DRAFT)
+        EX.build_datasheet(self.s,b)
+        self.assertEqual(report(self.s,b)['status'],'generated')
+        self.assertEqual(report(self.s,b)['errors'],[])
+        self.assertTrue(report(self.s,b)['available'])
+        self.assertEqual(b.status,M.B_READY)
+
+    def test_generated_sheet_delivery_failure_can_be_downloaded_and_retried(self):
+        from app.services.export_status import report
+        class UnavailableFileChannel(Channel):
+            def send_file(self,*args):raise RuntimeError('upload fixture failure')
+        self.document(10);b=self.ready(self.batch());conv=self.conversation(b)
+        S.transition(self.s,conv,S.CONFIRMING,awaiting='confirm')
+        channel=UnavailableFileChannel()
+        H._export(channel,self.s,conv,self.chat_message('确认'))
+        self.assertEqual(report(self.s,b)['status'],'delivery_failed')
+        self.assertIn('已生成，但发送失败',str(channel.messages))
+        self.assertNotEqual(conv.state,S.SHEET_REVIEW)
+        client=TestClient(app);client.cookies.set(auth.COOKIE,auth.make_token('admin'))
+        result=client.get(f'/admin/batches/{b.id}/datasheet')
+        self.assertEqual(result.status_code,200)
+        self.assertEqual(result.content,Path(b.datasheet_path).read_bytes())
+        H._export(Channel(),self.s,conv,self.chat_message('确认'))
+        self.assertEqual(conv.state,S.SHEET_REVIEW)
+        self.assertEqual(report(self.s,b)['status'],'delivered')
+
+    def test_backend_can_generate_download_and_show_failure_without_claiming_payments(self):
+        from app.services.export_status import report
+        doc=self.document(10);b=self.ready(self.batch());client=TestClient(app)
+        self.assertEqual(client.get(f'/admin/batches/{b.id}/datasheet',follow_redirects=False).status_code,302)
+        self.assertEqual(client.post(f'/admin/batches/{b.id}/datasheet',follow_redirects=False).status_code,302)
+        client.cookies.set(auth.COOKIE,auth.make_token('admin'))
+        self.assertEqual(client.get(f'/admin/batches/{b.id}/datasheet').status_code,404)
+        with patch('app.pipeline.datasheet.build',side_effect=RuntimeError('test backend render')):
+            response=client.post(f'/admin/batches/{b.id}/datasheet')
+        self.assertEqual(response.status_code,200)
+        self.assertIn('生成失败，待重试',response.text)
+        self.assertIn('test backend render',response.text)
+        response=client.post(f'/admin/batches/{b.id}/datasheet')
+        self.assertIn('通用表已生成',response.text)
+        self.s.expire_all();self.assertEqual(report(self.s,b)['status'],'generated')
+        self.assertEqual(b.status,M.B_READY)
+        self.assertNotEqual(doc.status,M.ST_USED)
+        self.assertEqual(client.get(f'/admin/batches/{b.id}/datasheet').status_code,200)
+        self.assertIn('台账未出表',client.get('/admin/batches').text)
+
+    def test_output_status_and_conflicts_are_exposed_by_api(self):
+        self.document(10);b=self.ready(self.batch());EX.build_datasheet(self.s,b)
+        client=TestClient(app);headers={'Authorization':'Bearer regression-api-token'}
+        result=client.get(f'/batches/{b.id}',headers=headers).json()
+        self.assertEqual(result['datasheet_export']['status'],'generated')
+        self.assertTrue(result['datasheet_export']['available'])
+        self.assertEqual(result['order_conflicts'],[])
+        RV.decide(self.s,b,[1],'defer');self.s.commit()
+        result=client.get(f'/batches/{b.id}',headers=headers).json()
+        self.assertIn('需重新生成',result['datasheet_export']['label'])
+        self.assertFalse(result['datasheet_export']['available'])
+        client.cookies.set(auth.COOKIE,auth.make_token('admin'))
+        self.assertEqual(client.get(f'/admin/batches/{b.id}/datasheet').status_code,404)
+
+    def test_expense_invoice_gap_is_separate_from_zero_unused_invoice_balance(self):
+        from app.services import material_check as MC
+        # 24 笔合成费用：模拟 8 笔覆盖不足，发票全部分配也仍有费用缺口。
+        paid=[90]*16+[100]*7+[62.56]
+        shares=[90]*16+[35]*7+[21.66]
+        for i,value in enumerate(paid):self.document(value,self.now+timedelta(hours=i))
+        invoice=self.document(1706.66,kind=M.KIND_INVOICE)
+        b=self.ready(self.batch())
+        for item,share in zip(b.items,shares):item.invoice=invoice;item.invoice_amount=share
+        self.s.commit();check=MC.for_batch(self.s,b)
+        self.assertEqual(check['included_total'],2202.56)
+        self.assertEqual(check['included_payment_total'],2202.56)
+        self.assertEqual(check['expense_invoice_covered'],1706.66)
+        self.assertEqual(check['invoice_gap_total'],495.90)
+        self.assertEqual(check['invoice_not_included'],0)
+        self.assertEqual(check['invoice_shortage_lower_bound'],495.90)
+        self.assertEqual(len(check['invoice_gap_rows']),8)
+        self.assertAlmostEqual(sum(row['gap'] for row in check['invoice_gap_rows']),495.90)
+        channel=Channel();conv=self.conversation(b)
+        H._on_text(channel,self.s,conv,self.chat_message('检查下我还缺少材料吗？'))
+        answer=str(channel.messages)
+        self.assertIn('仍有 495.90 元费用未获发票覆盖',answer)
+        self.assertIn('2202.56',answer)
+        self.assertIn('此余额不是费用缺票金额',answer)
+        client=TestClient(app);client.cookies.set(auth.COOKIE,auth.make_token('admin'))
+        page=client.get(f'/admin/batches/{b.id}').text
+        self.assertIn('费用缺票金额 495.90',page)
+        self.assertIn('票面仍至少不足 495.90',page)
+        self.assertEqual(len(b.items),24)
+
+    def test_invoice_gap_does_not_use_unlinked_invoice_pool_as_expense_coverage(self):
+        from app.services import material_check as MC
+        self.document(300);self.document(1000,kind=M.KIND_INVOICE)
+        b=self.ready(self.batch());check=MC.for_batch(self.s,b)
+        self.assertEqual(check['invoice_gap_total'],300)
+        self.assertEqual(check['invoice_shortage_lower_bound'],0)
+        self.assertEqual(check['expense_invoice_covered'],0)
+        self.assertIn('关联已有发票',str(MC.lines(check)))
+
+    def test_invoice_gap_separates_selected_pending_deferred_and_excluded_amounts(self):
+        from app.services import material_check as MC
+        for i,value in enumerate([100,200,300,400]):self.document(value,self.now+timedelta(hours=i))
+        b=self.batch();RV.decide(self.s,b,[1],'include');RV.decide(self.s,b,[2],'defer')
+        RV.decide(self.s,b,[3],'exclude');self.s.commit()
+        check=MC.for_batch(self.s,b)
+        self.assertEqual(check['payment_candidate_total'],1000)
+        self.assertEqual(check['included_total'],100)
+        self.assertEqual(check['invoice_gap_total'],100)
+        self.assertEqual(check['deferred_payment_total'],200)
+        self.assertEqual(check['excluded_payment_total'],300)
+        self.assertEqual(check['pending_payment_total'],400)
+
+    def test_invoice_gap_keeps_trip_only_and_unknown_amounts_explicit(self):
+        from app.services import material_check as MC
+        self.trips(1);self.document(None,None,status=M.ST_NEEDS_REVIEW)
+        b=self.ready(self.batch());check=MC.for_batch(self.s,b)
+        self.assertEqual(check['included_trip_total'],10)
+        self.assertEqual(check['included_payment_total'],0)
+        self.assertEqual(check['invoice_gap_total'],10)
+        self.assertEqual(check['unknown_expense_count'],1)
+        self.assertIn('不能核账通过',str(MC.lines(check)))
+
+    def test_full_invoice_coverage_does_not_hide_order_conflicts(self):
+        parsed={'order_no':'CONFLICT-123','order_type':'订单号','payment_platform':'alipay'}
+        self.document(10,parsed=parsed);duplicate=self.document(11,parsed=parsed)
+        self.document(10,kind=M.KIND_INVOICE)
+        b=self.ready(self.batch());conv=self.conversation(b);channel=Channel()
+        H._on_text(channel,self.s,conv,self.chat_message('材料齐全了吗？'))
+        self.assertIn('均有发票覆盖',str(channel.messages))
+        self.assertIn(f'副文件 #{duplicate.id}',str(channel.messages))
+        self.assertIn('原件待复核',str(channel.messages))
+
+    def test_legacy_order_conflict_explains_uncertain_identity_despite_equal_amount_time(self):
+        self.document(10,parsed={'order_no':'2026070122001234567890'})
+        self.document(10,parsed={'order_no':'2026070122001234567890',
+                                'order_type':'订单号','payment_platform':'alipay'})
+        b=self.ready(self.batch());conflicts=RV.order_conflicts(self.s,b)
+        self.assertEqual(len(conflicts),1)
+        self.assertEqual(conflicts[0]['reasons'],['支付平台或订单编号类型不明确'])
+
+    def test_backend_datasheet_retry_rejects_terminal_batches_and_preserves_history(self):
+        from app.services.batch_lifecycle import void_batch
+        from app.services.export_status import report
+        self.document(10);b=self.ready(self.batch());EX.build_datasheet(self.s,b)
+        path=Path(b.datasheet_path);contents=path.read_bytes()
+        void_batch(self.s,b)
+        client=TestClient(app);client.cookies.set(auth.COOKIE,auth.make_token('admin'))
+        self.assertEqual(client.post(f'/admin/batches/{b.id}/datasheet').status_code,409)
+        self.assertEqual(client.get(f'/admin/batches/{b.id}/datasheet').content,contents)
+        self.s.expire_all();self.assertEqual(b.status,M.B_VOID)
+        self.assertEqual(report(self.s,b)['status'],'generated')
+
+    def test_platform_false_delivery_result_is_not_recorded_as_success(self):
+        from app.services.export_status import report
+        class RefusedFileChannel(Channel):
+            def send_file(self,*args):return False
+        self.document(10);b=self.ready(self.batch());conv=self.conversation(b)
+        H._export(RefusedFileChannel(),self.s,conv,self.chat_message('确认'))
+        self.assertEqual(report(self.s,b)['status'],'delivery_failed')
+        self.assertNotEqual(conv.state,S.SHEET_REVIEW)
+        self.assertTrue(report(self.s,b)['available'])
+
+    def test_blocked_export_prioritizes_text_then_attaches_requested_originals(self):
+        parsed={'order_no':'CONFLICT-123','order_type':'订单号','payment_platform':'alipay'}
+        first=self.document(10,parsed=parsed);second=self.document(11,parsed=parsed)
+        docs=[first,second];paths={str(settings.blob_dir/d.rel_path) for d in docs}
+        originals={d.id:(settings.blob_dir/d.rel_path).read_bytes() for d in docs}
+        b=self.ready(self.batch());conv=self.conversation(b);channel=Channel()
+        H._export(channel,self.s,conv,self.chat_message('确认'))
+        self.assertFalse(any(len(m)==3 and m[1] in paths for m in channel.messages))
+        self.assertIn('金额：主件 10.00 元；副件 11.00 元',str(channel.messages))
+        self.assertIn('差额（副件－主件）+1.00 元',str(channel.messages))
+        self.assertNotIn('conflict_files_sent',conv.context)
+        H._on_text(channel,self.s,conv,self.chat_message('查看复核原件'))
+        attachments=[m for m in channel.messages if len(m)==3 and m[1] in paths]
+        self.assertEqual(len(attachments),2)
+        self.assertIn(f'候选1_主文件_文件{first.id}',attachments[0][2])
+        self.assertIn(f'候选1_冲突副件_文件{second.id}',attachments[1][2])
+        self.assertEqual({m[1] for m in attachments},paths)
+        self.assertEqual(set(conv.context['conflict_files_sent']),{first.id,second.id})
+        for d in docs:self.assertEqual(originals[d.id],(settings.blob_dir/d.rel_path).read_bytes())
+        self.assertFalse(self.s.get(M.PaymentDuplicate,second.id).confirmed)
+        self.assertEqual(b.status,M.B_DRAFT)
+
+    def test_conflict_attachment_cache_is_per_conversation_and_explicit_resend_works(self):
+        parsed={'order_no':'CONFLICT-123','order_type':'订单号','payment_platform':'alipay'}
+        docs=[self.document(10,parsed=parsed),self.document(11,parsed=parsed)]
+        paths={str(settings.blob_dir/d.rel_path) for d in docs}
+        b=self.ready(self.batch());conv=self.conversation(b);channel=Channel()
+        def count():return sum(len(m)==3 and m[1] in paths for m in channel.messages)
+        H._on_text(channel,self.s,conv,self.chat_message('材料齐全了吗？'))
+        self.assertEqual(count(),0)
+        H._status(channel,self.s,conv,self.chat_message('到哪了'))
+        self.assertEqual(count(),0)
+        self.assertIn('查看复核原件',str(channel.messages[-1]))
+        with patch('app.services.llm.get_client',side_effect=AssertionError('no model')):
+            H._on_text(channel,self.s,conv,self.chat_message('查看复核原件'))
+            self.assertEqual(count(),2)
+            H._on_text(channel,self.s,conv,self.chat_message('重发复核文件'))
+        self.assertEqual(count(),4)
+        other=self.conversation(b,chat_id='another-chat')
+        H._status(channel,self.s,other,self.chat_message('进度',chat_id='another-chat'))
+        self.assertEqual(count(),4)
+        H._on_text(channel,self.s,other,self.chat_message('查看复核原件',chat_id='another-chat'))
+        self.assertEqual(count(),6)
+        self.assertTrue(all(m[0]=='another-chat' for m in channel.messages[-3:] if len(m)==3 and m[1] in paths))
+
+    def test_multiple_conflicts_send_shared_canonical_original_once(self):
+        parsed={'order_no':'CONFLICT-123','order_type':'订单号','payment_platform':'alipay'}
+        docs=[self.document(n,parsed=parsed) for n in [10,11,12]]
+        paths={str(settings.blob_dir/d.rel_path) for d in docs}
+        b=self.ready(self.batch());conv=self.conversation(b);channel=Channel()
+        H._send_conflict_files(channel,self.s,conv,self.chat_message('复核'),b)
+        attachments=[m for m in channel.messages if len(m)==3 and m[1] in paths]
+        self.assertEqual(len(attachments),3)
+        self.assertEqual(len({m[1] for m in attachments}),3)
+        self.assertEqual(sum('主文件' in m[2] for m in attachments),1)
+
+    def test_failed_review_attachment_is_reported_and_retry_sends_only_failed_original(self):
+        parsed={'order_no':'CONFLICT-123','order_type':'订单号','payment_platform':'alipay'}
+        first=self.document(10,parsed=parsed);second=self.document(11,parsed=parsed)
+        second_path=str(settings.blob_dir/second.rel_path)
+        class PartiallyFailingChannel(Channel):
+            failed=True
+            def send_file(self,chat_id,path,filename=None):
+                self.messages.append((chat_id,path,filename))
+                if path==second_path and self.failed:return False
+        b=self.ready(self.batch());conv=self.conversation(b);channel=PartiallyFailingChannel()
+        H._send_conflict_files(channel,self.s,conv,self.chat_message('复核'),b)
+        self.assertEqual(conv.context['conflict_files_sent'],[first.id])
+        self.assertIn(f'文件 #{second.id}',str(channel.messages[-1]))
+        self.assertIn('发送失败',str(channel.messages[-1]))
+        self.assertIn('重发复核文件',str(channel.messages[-1]))
+        channel.failed=False;channel.messages.clear()
+        H._send_conflict_files(channel,self.s,conv,self.chat_message('复核'),b)
+        attachments=[m for m in channel.messages if len(m)==3]
+        self.assertEqual(len(attachments),1)
+        self.assertEqual(attachments[0][1],second_path)
+        self.assertEqual(set(conv.context['conflict_files_sent']),{first.id,second.id})
+        self.assertFalse(self.s.get(M.PaymentDuplicate,second.id).confirmed)
+
+    def test_missing_review_original_is_not_reported_as_delivered(self):
+        parsed={'order_no':'CONFLICT-123','order_type':'订单号','payment_platform':'alipay'}
+        first=self.document(10,parsed=parsed);second=self.document(11,parsed=parsed)
+        (settings.blob_dir/second.rel_path).unlink()
+        b=self.ready(self.batch());conv=self.conversation(b);channel=Channel()
+        H._send_conflict_files(channel,self.s,conv,self.chat_message('复核'),b)
+        self.assertEqual(conv.context['conflict_files_sent'],[first.id])
+        self.assertIn('服务器原件缺失',str(channel.messages[-1]))
+        self.assertIn('补传',str(channel.messages[-1]))
+        self.assertEqual(len([m for m in channel.messages if len(m)==3]),1)
+
+    def test_review_attachment_does_not_restore_context_after_concurrent_cancel(self):
+        from app.services.batch_lifecycle import void_batch
+        parsed={'order_no':'CONFLICT-123','order_type':'订单号','payment_platform':'alipay'}
+        self.document(10,parsed=parsed);self.document(11,parsed=parsed)
+        b=self.ready(self.batch());conv=self.conversation(b)
+        class CancellingChannel(Channel):
+            cancelled=False
+            def send_file(inner,*args):
+                inner.messages.append(args)
+                if not inner.cancelled:
+                    inner.cancelled=True
+                    with DB.SessionLocal() as other:void_batch(other,other.get(M.Batch,b.id))
+        H._send_conflict_files(CancellingChannel(),self.s,conv,self.chat_message('复核'),b)
+        self.s.refresh(conv)
+        self.assertIsNone(conv.batch_id)
+        self.assertEqual(conv.state,S.IDLE)
+        self.assertEqual(conv.context,{})
+
+    def test_conflict_text_displays_complete_fields_and_unknowns_without_fabrication(self):
+        original=self.document(10,parsed={'order_no':'2026070122001234567890'})
+        original.merchant='滴滴';self.s.commit()
+        duplicate=self.document(10,self.now+timedelta(minutes=2),
+            parsed={'order_no':'2026070122001234567890','order_type':'订单号','payment_platform':'alipay'})
+        b=self.ready(self.batch());conflict=RV.order_conflicts(self.s,b)[0]
+        self.assertEqual(conflict['canonical_order_no'],'2026070122001234567890')
+        self.assertIsNone(conflict['canonical_platform'])
+        self.assertEqual(conflict['duplicate_platform'],'alipay')
+        text='\n'.join(H._conflict_text(conflict))
+        for value in ['订单号：主件 2026070122001234567890；副件 2026070122001234567890',
+                      '支付平台：主件 未识别；副件 alipay','编号类型：主件 未识别；副件 订单号',
+                      '商户：主件 滴滴；副件 未识别','相差 120 秒','+0.00 元',
+                      '消费时间不同','支付平台或订单编号类型不明确']:
+            self.assertIn(value,text)
+        before=(original.amount,duplicate.amount)
+        conflict['duplicate_amount']=None;conflict['duplicate_time']=None
+        text='\n'.join(H._conflict_text(conflict))
+        self.assertIn('副件 未识别',text)
+        self.assertIn('差额未知',text)
+        self.assertIn('时间差未知',text)
+        self.assertEqual(before,(original.amount,duplicate.amount))
+
     def test_platforms_and_identifier_types_are_distinct(self):
         for platform,typ in [('alipay','订单号'),('wechat','订单号'),('alipay','商户订单号')]:
             self.document(10,parsed={'order_no':'12345678','payment_platform':platform,'order_type':typ})

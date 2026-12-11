@@ -112,6 +112,15 @@ class Batch(Base):
     template: Mapped["Template | None"] = relationship()
 
 
+class DatasheetExport(Base):
+    """最近一次通用表生成结果，与最终台账是否完成分别记录。"""
+    __tablename__ = "datasheet_exports"
+    batch_id: Mapped[int] = mapped_column(ForeignKey("batches.id"), primary_key=True)
+    status: Mapped[str] = mapped_column(String(24))
+    errors: Mapped[list] = mapped_column(JSON, default=list)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+
+
 class ExpenseItem(Base):
     """确认后的报销条目，对应台账一行。
 
