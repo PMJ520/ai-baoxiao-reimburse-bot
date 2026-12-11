@@ -93,6 +93,8 @@ def get_batch(batch_id: int, session=Db):
                    "amount": float(i.amount) if i.amount is not None else None,
                    "invoice_amount": float(i.invoice_amount)
                    if i.invoice_amount is not None else None,
+                   'substitute_amount': float(sum(share.amount for share in i.substitutes)),
+                   'substitutes': [{'document_id': share.document_id, 'amount': float(share.amount)} for share in i.substitutes],
                    "detail": i.detail, "category": i.category,
                    "voucher_type": i.voucher_type,
                    "review": {"kind": i.evidence.kind, "decision": i.evidence.decision,

@@ -76,6 +76,8 @@
 <table><thead><tr><th>候选</th><th>来源</th><th>费用金额</th><th>发票覆盖</th><th>缺票金额</th></tr></thead><tbody>
 {% for gap in invoice_check.invoice_gap_rows %}<tr><td>{{ gap.seq }}</td><td>{{ gap.filename }}</td><td>{{ '%.2f'|format(gap.amount) }}</td><td>{{ '%.2f'|format(gap.covered) }}</td><td>{{ '%.2f'|format(gap.gap) }}</td></tr>{% endfor %}</tbody></table></div>
 <div class="panel"><div class="hd">发票金额去向（当前资料库）</div>
+{% if invoice_check.substitute_invoices %}<div style="padding:12px"><strong>用户指定替票</strong>
+{% for inv in invoice_check.substitute_invoices %}<p><a href="/admin/documents/{{ inv.id }}">#{{ inv.id }} {{ inv.filename }}</a>：本批使用 {{ '%.2f'|format(inv.used) }} 元，剩余 {{ '%.2f'|format(inv.remaining) }} 元。</p>{% endfor %}</div>{% endif %}
 <p style="padding:12px">票面合计 {{ '%.2f'|format(invoice_check.invoice_pool_total) }} 元，剩余可用 {{ '%.2f'|format(invoice_check.invoice_available_total) }} 元；尚未分配给本批的发票余额 {{ '%.2f'|format(invoice_check.invoice_not_included) }} 元。此余额不是费用缺票金额。<br>
 待确认支付记录 {{ '%.2f'|format(invoice_check.pending_payment_total) }} 元，仅行程记录 {{ '%.2f'|format(invoice_check.pending_trip_total) }} 元（歧义行程不重复累加）。<br>
 {{ invoice_check.scope_note }}{% if invoice_check.unknown_invoice_count %}<br>另有 {{ invoice_check.unknown_invoice_count }} 张发票金额未识别，请订正后重新核对。{% endif %}</p>
@@ -94,7 +96,7 @@
 <div class="panel"><div class="hd">条目 <span class="muted">{{ '明细与类别可直接改' if batch_editable(b.status) else '已锁定，仅供查看' }}</span></div>
 {% if batch_editable(b.status) %}<form method="post" action="/admin/batches/{{ b.id }}/items">{% endif %}
 <table><thead><tr>
-  <th>序</th><th>消费时间</th><th class="num">实付</th><th class="num">发票额</th>
+  <th>序</th><th>消费时间</th><th class="num">实付</th><th class="num">原票额</th><th class="num">替票额</th>
   <th class="num">差额</th><th>凭证</th><th>费用具体明细</th><th>类别</th>
 </tr></thead><tbody>
 {% for it in items %}<tr>
@@ -102,7 +104,8 @@
   <td>{{ it.occurred_at.strftime('%Y-%m-%d %H:%M') if it.occurred_at else '—' }}</td>
   <td class="num">{{ '%.2f'|format(it.amount) if it.amount is not none else '—' }}</td>
   <td class="num dim">{{ '%.2f'|format(it.invoice_amount) if it.invoice_amount is not none else '—' }}</td>
-  <td class="num">{% set d = (it.amount or 0) - (it.invoice_amount or 0) %}
+  <td class="num">{{ '%.2f'|format(substitute_covered(it)) }}{% for share in it.substitutes %}<br><a href="/admin/documents/{{ share.document_id }}">替票 #{{ share.document_id }}</a>{% endfor %}</td>
+  <td class="num">{% set d = (it.amount or 0) - (it.invoice_amount or 0) - substitute_covered(it) %}
       {% if d > 0 %}<span style="color:var(--warn)">+{{ '%.2f'|format(d) }}</span>{% else %}—{% endif %}</td>
   <td>{{ voucher_tag(it.voucher_type)|safe }}</td>
   <td>{% if batch_editable(b.status) %}<input name="detail_{{ it.seq }}" value="{{ it.detail or '' }}" style="width:100%">{% else %}{{ it.detail or '—' }}{% endif %}</td>
@@ -111,7 +114,7 @@
       {% for c in categories %}<option value="{{c}}" {{ 'selected' if c==it.category }}>{{c}}</option>{% endfor %}
       </select>{% else %}{{ it.category or '—' }}{% endif %}</td>
 </tr>{% endfor %}
-{% if not items %}<tr><td colspan="8" class="empty">该批次没有条目</td></tr>{% endif %}
+{% if not items %}<tr><td colspan="9" class="empty">该批次没有条目</td></tr>{% endif %}
 </tbody></table>
 {% if items and batch_editable(b.status) %}<div style="padding:14px 16px;border-top:1px solid var(--line)">
   <button class="primary" type="submit">保存条目</button>

@@ -23,6 +23,7 @@ from ..db.base import SessionLocal
 from ..services import templates as TPL
 from ..services import review as RV
 from ..services import dedup
+from ..services.substitute import covered as substitute_covered
 from ..services.enrich import CATEGORIES
 from . import auth
 
@@ -71,12 +72,14 @@ def _asset_version():
 ASSET_V = _asset_version()
 
 tpl.env.globals.update(
+    substitute_covered=substitute_covered,
     asset_v=ASSET_V,
     preview_kind=preview_kind,
     kind_name=lambda k: _KIND.get(k, k),
     status_tag=lambda s: _tag(_TAGCLS.get(s, "mute"), _STATUS.get(s, s)),
     batch_tag=lambda s: _tag(*_BATCH.get(s, ("mute", s))),
     voucher_tag=lambda v: _tag({"发票": "ok", "发票+替票": "warn",
+                                '替票（已补）': 'ok', '替票（部分已补）': 'warn',
                                 "替票": "bad"}.get(v, "mute"), v or "—"),
     batch_editable=lambda status: status in M.B_EDITABLE,
     match_note=RV.match_note,
@@ -310,10 +313,11 @@ def batch_detail(request: Request, batch_id: int, saved: int = 0, msg: str = "")
         ensure_review(s, b)
         items = list(b.items)
         total = float(sum(i.amount or 0 for i in RV.selected(b)))
-        inv_total = float(sum(i.invoice_amount or 0 for i in RV.selected(b)))
+        inv_total = float(sum((i.invoice_amount or 0) + substitute_covered(i) for i in RV.selected(b)))
         match_options = RV.match_options(b)
         from ..services.material_check import for_batch
         invoice_check = for_batch(s, b)
+        if invoice_check:inv_total = invoice_check['expense_invoice_covered']
         from ..services.export_status import report
         datasheet_export = report(s, b)
         order_conflicts = RV.order_conflicts(s, b)

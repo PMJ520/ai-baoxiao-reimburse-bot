@@ -87,6 +87,8 @@ def decide(session, batch, seqs, decision):
         session.flush()
     batch.datasheet_path = None
     session.flush()
+    from .substitute import rebalance
+    rebalance(session, batch)
 
 
 def correct_trip(session, batch, seq, amount, occurred_at):
@@ -388,6 +390,8 @@ def validate(session, batch, *, people=False):
     dedup.sync(session)
     if batch.status != M.B_DONE:
         refresh_sources(session, batch)
+        from .substitute import rebalance
+        rebalance(session, batch)
     errors = []
     if pending(batch):
         errors.append("还有待核对条目，请逐笔选择纳入、排除或暂缓")
@@ -450,11 +454,16 @@ def validate(session, batch, *, people=False):
                 errors.append(prefix + "的发票分摊金额无效")
             elif it.amount is not None and it.invoice_amount > it.amount:
                 errors.append(prefix + "的发票分摊超过实付金额，请复核")
+        from .substitute import covered
+        if it.amount is not None and Decimal(str(it.invoice_amount or 0)) + covered(it) > it.amount:
+            errors.append(prefix + '的原票与替票合计超过费用金额')
     invoice_totals = {}
     for it in items:
         if it.invoice_document_id and it.invoice_amount is not None:
             invoice_totals[it.invoice_document_id] = invoice_totals.get(
                 it.invoice_document_id, Decimal(0)) + Decimal(str(it.invoice_amount))
+        for share in it.substitutes:
+            invoice_totals[share.document_id] = invoice_totals.get(share.document_id, Decimal(0)) + Decimal(str(share.amount))
     for doc_id, total in invoice_totals.items():
         invoice = session.get(M.Document, doc_id)
         if invoice.amount is None or total > Decimal(str(invoice.amount)):

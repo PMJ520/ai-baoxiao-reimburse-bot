@@ -142,7 +142,7 @@ def _seen(session, platform, message_id):
 
 # ---------- 文件 ----------
 def _on_files(channel, session, conv, msg):
-    lines, added = [], 0
+    lines, added, invoice_ids = [], 0, []
     for att in msg.attachments:
         try:
             data = att.fetch() if att.fetch else None
@@ -157,10 +157,16 @@ def _on_files(channel, session, conv, msg):
             lines.append(f"· {att.filename} 处理失败：{e}")
             continue
         added += 1
+        if doc.kind == M.KIND_INVOICE:invoice_ids.append(doc.id)
         lines.append(_describe(doc, created))
     if lines:
         head = f"收到 {added} 个文件：" if added else "收到，但没能处理："
         channel.send_text(msg.chat_id, head + "\n" + "\n".join(lines))
+    if added:
+        conv.context = {**(conv.context or {}), 'last_invoice_ids': sorted(set(invoice_ids))}
+        session.commit()
+    if added and _substitute_command(channel, session, conv, msg):
+        return added
     if added and conv.batch_id:
         batch = session.get(M.Batch, conv.batch_id)
         if batch and batch.status in M.B_EDITABLE:
@@ -179,6 +185,7 @@ def _describe(doc, created):
         return f"· 这笔交易之前收过了（{when} {amt}），不会重复计入"
     kind = {"payment": "支付截图", "invoice": "发票",
             "itinerary": "行程单"}.get(doc.kind, "文件")
+    if doc.kind == M.KIND_INVOICE:kind += f' #{doc.id}'
     if doc.status == M.ST_NEEDS_REVIEW:
         return f"· {doc.filename}（{kind}）没认全：{doc.parse_error}，稍后我会问你"
     if doc.kind == M.KIND_ITINERARY:
@@ -246,6 +253,8 @@ def _on_text(channel, session, conv, msg):
     # 群里发不了文件的平台，顺带把人引到单聊。只补提示、不拦截——
     # 群里该能用的指令仍旧照常执行
     _nudge_to_p2p(channel, session, conv, msg)
+    if _substitute_command(channel, session, conv, msg):
+        return
     if _order_review_command(channel, session, conv, msg):
         return
     if re.fullmatch(r"(?:请)?(?:重发|发送|发一下|查看)(?:订单)?(?:冲突|复核)(?:原件|文件)[。！!]?"
@@ -627,6 +636,58 @@ def _order_review_command(channel, session, conv, msg):
     return True
 
 
+def _substitute_command(channel, session, conv, msg):
+    text = (msg.text or '').strip()
+    explicit = re.fullmatch(r'(?:将|把)?(?:发票|文件)\s*#?\s*(\d+)\s*(?:作为|作|用作|设为|当作)(?:本批)?替票[。！!]*', text)
+    recent = re.fullmatch(r'(?:这(?:一)?(?:份|张)|这(?:些|几张)|刚(?:才)?(?:发|上传)的|上一(?:份|张))(?:发票|文件)?\s*(?:作为|作|用作|设为|当作)\s*替票[。！!]*', text)
+    question = '替票' in text and bool(re.search(r'吗|么|没|是否|[？?]|多少|哪些|情况', text))
+    if not explicit and not recent and not question:
+        return False
+    batch = session.get(M.Batch, conv.batch_id) if conv.batch_id else None
+    if not batch:
+        channel.send_text(msg.chat_id, '已收到材料。请先指定消费周期整理，再回复「发票 文件ID 作为替票」，以免用到错误批次。')
+        return True
+    from ..services import substitute as SUB, material_check as MC
+    if question:
+        check = MC.for_batch(session, batch)
+        if check:
+            lines = MC.lines(check)
+            if not check['substitute_invoices']:
+                lines.append('当前尚未指定替票。已收到文件不等于已经用于补缺口，可用下列文件编号指定：')
+                ids = (conv.context or {}).get('last_invoice_ids') or []
+                # 兼容升级前已上传、但没有保留附件说明的发票。
+                if not ids:
+                    ids = [row['id'] for row in check['invoices'] if row['unassigned'] > 0]
+                for key in ids:
+                    doc = session.get(M.Document, key)
+                    if doc:lines.append(f'发票 #{key}：{doc.filename}，{doc.amount} 元；回复「发票 {key} 作为替票」。')
+            channel.send_post(msg.chat_id, '替票使用情况', lines)
+        else:
+            channel.send_text(msg.chat_id, '该批次已完成或已作废，请在历史批次查看记录，不能再添加替票。')
+        return True
+    ids = [int(explicit[1])] if explicit else (conv.context or {}).get('last_invoice_ids') or []
+    if not ids or (not explicit and len(ids) > 1 and text.startswith(('这一', '这份', '这张', '上一'))):
+        channel.send_text(msg.chat_id, '无法确定你指的是哪张发票，请回复「发票 文件ID 作为替票」，或重新附上该发票并说明「这一份作为替票」。')
+        return True
+    try:
+        SUB.designate(session, batch, ids)
+        session.commit()
+    except ValueError as exc:
+        session.rollback()
+        channel.send_text(msg.chat_id, str(exc))
+        return True
+    except Exception:
+        session.rollback()
+        log.exception('指定替票失败')
+        channel.send_text(msg.chat_id, '本次替票指定未保存，请重试。文件仍保留。')
+        return True
+    S.transition(session, conv, S.CONFIRMING, awaiting='review' if RV.pending(batch) else 'confirm')
+    channel.send_post(msg.chat_id, '替票已加入本批',
+                      ['按已纳入费用的缺口分摊，费用总额和原票关联保留。', *MC.lines(MC.for_batch(session,batch)),
+                       '旧明细表已失效；回复「确认」重新生成通用表，再核对出台账。'])
+    return True
+
+
 def _send_conflict_files(channel, session, conv, msg, batch, *, force=False):
     """发送服务器保存的原件，成功后按会话记忆；失败的文件允许下次重试。"""
     from pathlib import Path
@@ -716,8 +777,14 @@ def _answer_batch_question(channel, session, conv, msg):
         current = [it for it in batch.items if RV.included(it) or
                    (it.evidence and it.evidence.decision == 'pending')]
         missing_pay = [it.seq for it in current if not it.document_id]
-        missing_invoice = [it.seq for it in current if not it.invoice_document_id or
-                           it.invoice_amount is None or (it.amount is not None and it.invoice_amount < it.amount)]
+        from ..services import substitute as SUB
+        assignments, _ = SUB.plan(session, batch)
+        missing_invoice = []
+        for it in current:
+            extra = sum((share for _, share in assignments[it.id]), SUB.ZERO)
+            covered = SUB.amount(it.invoice_amount) + extra if it.invoice_document_id else extra
+            if (not it.invoice_document_id and not extra) or (it.amount is not None and covered < SUB.amount(it.amount)):
+                missing_invoice.append(it.seq)
         unlinked_trip = [it.seq for it in current if not it.evidence or not it.evidence.itinerary_document_id]
         invalid = [it.seq for it in current if it.amount is None or it.occurred_at is None]
         lines = [f"本批候选 {len(batch.items)} 笔，已纳入 {len(RV.selected(batch))} 笔，待核对决定 {len(RV.pending(batch))} 笔。",
@@ -1163,6 +1230,8 @@ def _summary_lines(s):
     out.append(f"合计 {s['n_total']} 笔　{s['total']:,.2f} 元")
     if s["inv_ledger"]:
         out.append(f"其中有发票 {s['inv_ledger']:,.2f} 元")
+    if s.get('substitute_covered'):
+        out.append(f"原票覆盖 {s['original_invoice_covered']:,.2f} 元 · 已补替票 {s['substitute_covered']:,.2f} 元")
     if s["sub_total"]:
         out.append(f"需替票 {s['sub_total']:,.2f} 元（{s['n_sub']} 笔）")
     out.append("")
@@ -1184,6 +1253,8 @@ def _make_ledger(channel, session, conv, msg):
     except ValueError as exc:
         return channel.send_text(msg.chat_id, str(exc))
     RV.refresh_sources(session, b)
+    from ..services.substitute import rebalance
+    rebalance(session, b)
     miss = EX2.missing_fields(b)
     if miss:
         if "需求人" in miss or "经办人" in miss:

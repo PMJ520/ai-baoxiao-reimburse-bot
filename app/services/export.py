@@ -35,6 +35,13 @@ def _rows(batch: M.Batch):
     for it in RV.selected(batch):
         if it.amount is None or it.occurred_at is None:
             raise ValueError(f"第 {it.seq} 笔缺少金额或消费时间，请补齐或暂缓")
+        from .substitute import covered
+        substitute_amount = float(covered(it))
+        names = ([it.invoice.filename] if it.invoice else []) + [f'替票：{share.invoice.filename}' for share in it.substitutes]
+        effective = float(it.invoice_amount or 0) + substitute_amount
+        note = _evidence_note(it)
+        if substitute_amount:
+            note = (note + '；' if note else '') + f'用户指定替票覆盖 {substitute_amount:.2f} 元'
         out.append({
             "seq": it.seq,
             "candidate_seq": it.seq,
@@ -43,10 +50,13 @@ def _rows(batch: M.Batch):
             "amount": float(it.amount),
             "detail": it.detail or "",
             "category": it.category or "其他",
-            "invoice": it.invoice.filename if it.invoice else None,
-            "invoice_amount": float(it.invoice_amount)
-            if it.invoice_amount is not None else None,
-            "note": _evidence_note(it),
+            "invoice": '；'.join(names) or None,
+            "invoice_amount": effective if names else None,
+            'original_invoice_amount': float(it.invoice_amount or 0),
+            'substitute_amount': substitute_amount,
+            'voucher': ('发票+替票' if it.invoice else '替票（已补）' if effective >= float(it.amount)
+                        else '替票（部分已补）') if substitute_amount else None,
+            "note": note,
             "shot": f"{it.document.id}_{Path(it.document.filename).name}" if it.document else None,
             "_doc": it.document,
         })
@@ -140,6 +150,8 @@ def _archive(session, batch, out_dir):
                     entries.append((name, f"第 {seq} 行的其他支付截图，未重复计费"))
         if it.invoice:
             inv_seqs.setdefault(it.invoice.id, []).append(seq)
+        for share in it.substitutes:
+            inv_seqs.setdefault(share.document_id, []).append(seq)
 
     seen_inv = {}
     for it in RV.selected(batch):
@@ -153,6 +165,18 @@ def _archive(session, batch, out_dir):
         if _copy(d, mat / name):
             which = "、".join(str(x) for x in seqs)
             entries.append((name, f"第 {which} 行的发票"))
+
+    for it in items:
+        for share in it.substitutes:
+            doc = share.invoice
+            if doc.id in seen_inv:
+                continue
+            seen_inv[doc.id] = True
+            seqs = sorted(set(inv_seqs[doc.id]))
+            name = f"替票_{doc.id}_{_safe(Path(doc.filename).stem)}{Path(doc.rel_path).suffix}"
+            used = sum(float(s.amount) for row in items for s in row.substitutes if s.document_id == doc.id)
+            if _copy(doc, mat / name):
+                entries.append((name, f"用户指定替票，覆盖第 {'、'.join(map(str,seqs))} 行，本批使用 {used:.2f} 元，原件保留"))
 
     # 行程单：整份复制，但要讲清本次只用到其中哪几趟——剩下的趟次
     # 往往归属别的批次，那边也会各自留一份副本
@@ -204,10 +228,10 @@ def _prepare(batch):
 def _invoice_list(batch):
     out, seen = [], set()
     for it in RV.selected(batch):
-        d = it.invoice
-        if d and d.id not in seen:
-            seen.add(d.id)
-            out.append((d.filename, float(d.amount) if d.amount is not None else 0.0))
+        for d in ([it.invoice] if it.invoice else []) + [share.invoice for share in it.substitutes]:
+            if d.id not in seen:
+                seen.add(d.id)
+                out.append((d.filename, float(d.amount) if d.amount is not None else 0.0))
     return out
 
 
@@ -227,7 +251,9 @@ def category_summary(batch):
     return {"categories": sorted(cats.items(), key=lambda x: -x[1][1]),
             "total": st["total"], "n_total": st["n_total"],
             "inv_ledger": st["inv_ledger"], "sub_total": st["sub_total"],
-            "n_sub": st["n_sub"]}
+            "n_sub": st["n_sub"],
+            'substitute_covered': round(sum(r['substitute_amount'] for r in rows),2),
+            'original_invoice_covered': round(sum(r['original_invoice_amount'] for r in rows),2)}
 
 
 def _build_datasheet(session, batch: M.Batch):
@@ -247,6 +273,7 @@ def _build_datasheet(session, batch: M.Batch):
     st = MF.settle(rows, _invoice_list(batch))
     DS.build(_datasheet_rows(rows), images, st, str(sheet), cache_dir=str(cache))
     _review_sheet(batch, sheet)
+    _substitute_sheet(batch, sheet)
     batch.datasheet_path = str(sheet)
     batch.status = M.B_READY
     from .export_status import record
@@ -299,6 +326,16 @@ def _build_ledger(session, batch: M.Batch, out_name="费用报销台账.xlsx"):
     if entries:
         text += "\n\n" + MF.materials_text(entries)
     text += "\n\n" + review_text(batch)
+    shares = {}
+    for item in RV.selected(batch):
+        for share in item.substitutes:
+            shares[share.document_id] = shares.get(share.document_id, 0) + float(share.amount)
+    if shares:
+        from .invoice_usage import available
+        text += '\n\n用户指定替票（不新增费用）\n'
+        for doc_id, used in shares.items():
+            doc = session.get(M.Document, doc_id)
+            text += f'替票 #{doc_id} {doc.filename}：本批使用 {used:.2f} 元，当前剩余 {available(session,doc):.2f} 元。\n'
     manifest = out_dir / "交付清单.txt"
     manifest.write_text(text, encoding="utf-8")
 
@@ -404,6 +441,24 @@ def build(session, batch: M.Batch, out_name="费用报销台账.xlsx"):
     return xlsx, manifest, sheet, text
 
 
+def _substitute_sheet(batch, path):
+    from openpyxl import load_workbook
+    rows = [(it, share) for it in RV.selected(batch) for share in it.substitutes]
+    if not rows:
+        return
+    book = load_workbook(path)
+    sheet = book.create_sheet('替票分摊')
+    sheet.append(['费用候选', '替票文件ID', '替票原件', '本笔替票金额', '本笔原票金额', '费用金额'])
+    for item, share in rows:
+        sheet.append([item.seq, share.document_id, share.invoice.filename, float(share.amount),
+                      float(item.invoice_amount or 0), float(item.amount)])
+    for column in ('D','E','F'):
+        for cell in sheet[column][1:]:cell.number_format = '#,##0.00'
+    sheet.column_dimensions['C'].width = 48
+    sheet.freeze_panes = 'A2'
+    book.save(path)
+
+
 def _datasheet_rows(rows):
     """把管线行转成通用数据表的行。
 
@@ -425,7 +480,7 @@ def _datasheet_rows(rows):
             "invoice": r.get("invoice"),
             "invoice_amount": inv,
             "diff": diff or None,
-            "voucher": ("替票" if inv is None
+            "voucher": r.get('voucher') or ("替票" if inv is None
                         else ("发票+替票" if diff > 0 else "发票")),
             "shot": r.get("shot"),
             # 备注与内置台账同一套算法：有发票但不足额时自动写明差额需替票。

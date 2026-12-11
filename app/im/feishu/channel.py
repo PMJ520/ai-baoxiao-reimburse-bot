@@ -175,12 +175,14 @@ class FeishuChannel:
 
 def _post_text(body):
     """富文本消息取纯文字，忽略排版。"""
-    out = []
+    out = [body['title']] if body.get('title') else []
     for para in (body.get("content") or []):
+        text = []
         for node in para:
             if node.get("tag") == "text":
-                out.append(node.get("text", ""))
-    return "".join(out)
+                text.append(node.get("text", ""))
+        if text:out.append(''.join(text))
+    return "\n".join(out)
 
 
 def _post_media(body):

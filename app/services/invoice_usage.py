@@ -28,6 +28,8 @@ def reserve(session, batch, items):
     for item in items:
         if item.invoice_document_id:
             totals[item.invoice_document_id] = totals.get(item.invoice_document_id, Decimal(0)) + Decimal(str(item.invoice_amount))
+        for share in item.substitutes:
+            totals[share.document_id] = totals.get(share.document_id, Decimal(0)) + Decimal(str(share.amount))
     for doc_id, amount in sorted(totals.items()):
         existing = session.get(M.BatchInvoiceUse, (batch.id, doc_id))
         if existing:

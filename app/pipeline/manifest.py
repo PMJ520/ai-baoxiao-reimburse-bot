@@ -36,7 +36,7 @@ def _row(label, amount, count=None):
 
 
 def settle(rows, invoices):
-    """按凭证性质拆分。替票为纸质凭证、不在材料内，只报台账应有金额。"""
+    """按实际票据覆盖拆分；已提供并分摊的替票计入覆盖，剩余差额仍待补。"""
     total = round(sum(r["amount"] for r in rows), 2)
     inv_ledger = round(sum(r.get("invoice_amount") or 0 for r in rows), 2)
     actual_inv = round(sum(a for _f, a in invoices), 2)
@@ -48,6 +48,8 @@ def settle(rows, invoices):
         if gap > 0:
             need[(gap, "无发票" if not r.get("invoice") else "发票差额")] += 1
     return {
+        'substitute_covered': round(sum(r.get('substitute_amount', 0) for r in rows), 2),
+        'original_invoice_covered': round(sum(r.get('original_invoice_amount', r.get('invoice_amount') or 0) for r in rows), 2),
         "total": total, "n_total": len(rows),
         "inv_ledger": inv_ledger, "actual_inv": actual_inv,
         "missing_inv": round(inv_ledger - actual_inv, 2),
@@ -87,6 +89,9 @@ def build_text(rows, s, cfg, ledger_name, excluded=(), todo_fields=(), n_docs=0,
     for cat, (n, amt) in s["by_cat"]:
         L.append(_row(f"    {cat}", amt, n))
 
+    if s.get('substitute_covered'):
+        L += ['', _row('  原票覆盖', s['original_invoice_covered']),
+              _row('  用户指定替票已覆盖', s['substitute_covered'])]
     L += ["", "", "二、发票情况", SUB,
           _row("  台账应开发票金额", s["inv_ledger"]),
           _row("  实际发票金额", s["actual_inv"]),

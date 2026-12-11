@@ -101,6 +101,7 @@ def build_ledger(rows, images, cfg, out_path):
             note = r.get("note") or cfg["替票备注模板"].format(diff=diff)
         else:
             voucher, note = "发票", r.get("note")
+        voucher = r.get('voucher') or voucher
         vals = [r["seq"], r["date"], r["amount"], cfg["需求部门"], cfg["需求人"],
                 cfg["是否通过采购流程"], r["detail"],
                 cfg["数量"], cfg["规格"],

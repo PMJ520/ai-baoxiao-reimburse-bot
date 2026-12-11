@@ -19,7 +19,9 @@ def summarize(invoices, rows):
     coverage = Decimal(0)
     for row in known:
         paid = amount(row['amount'])
-        covered = min(paid, max(Decimal(0), amount(row.get('invoice_amount')))) if row.get('invoice_id') else Decimal(0)
+        original = amount(row.get('invoice_amount')) if row.get('invoice_id') else Decimal(0)
+        substitutes = sum((amount(share['amount']) for share in row.get('substitutes', [])), Decimal(0))
+        covered = min(paid, max(Decimal(0), original + substitutes))
         coverage += covered
         if paid > covered:
             gaps.append({'seq': row.get('seq', row.get('id')), 'amount': float(paid),
@@ -32,6 +34,8 @@ def summarize(invoices, rows):
                         if r["decision"] == "include"), Decimal(0))
         pending = sum((amount(r.get("invoice_amount")) for r in linked
                        if r["decision"] == "pending"), Decimal(0))
+        included += sum((amount(share['amount']) for row in selected for share in row.get('substitutes', [])
+                         if share['id'] == invoice['id']), Decimal(0))
         balance = amount(invoice.get("available_amount"))
         checks.append({**invoice, "included": float(included), "pending": float(pending),
                        "not_included": float(max(Decimal(0), balance - included)),
@@ -39,6 +43,7 @@ def summarize(invoices, rows):
                        "overallocated": float(max(Decimal(0), included + pending - balance))})
     invoice_available = sum((amount(v.get('available_amount')) for v in invoices), Decimal(0))
     return {
+        'substitute_invoices': [],
         'included_total': float(total), 'included_count': len(selected),
         'included_payment_total': float(sum((amount(r['amount']) for r in known if r['document_id']), Decimal(0))),
         'included_trip_total': float(sum((amount(r['amount']) for r in known if not r['document_id']), Decimal(0))),
@@ -46,6 +51,7 @@ def summarize(invoices, rows):
         'deferred_payment_total': float(sum((amount(r['amount']) for r in rows if r['document_id'] and r['decision'] == 'defer'), Decimal(0))),
         'excluded_payment_total': float(sum((amount(r['amount']) for r in rows if r['document_id'] and r['decision'] == 'exclude'), Decimal(0))),
         'expense_invoice_covered': float(coverage), 'invoice_gap_total': float(total - coverage),
+        'substitute_covered_total': float(sum((amount(share['amount']) for row in selected for share in row.get('substitutes', [])), Decimal(0))),
         'invoice_gap_rows': gaps, 'invoice_shortage_lower_bound': float(max(Decimal(0), total - invoice_available)),
         'unknown_expense_count': len(selected) - len(known),
         "invoices": checks,
@@ -78,17 +84,26 @@ def for_batch(session, batch):
                 by_id[doc.id] = doc
     invoices = [{**_doc_dict(doc), "available_amount": float(available(session, doc))
                  if doc.status != M.ST_EXCLUDED else 0} for doc in by_id.values()]
+    from . import substitute as SUB
+    assignments, substitutes = SUB.plan(session, batch)
     rows = [{"seq": it.seq, "amount": it.amount, "document_id": it.document_id,
+             'substitutes': [{'id': doc.id, 'amount': float(share)} for doc, share in assignments[it.id]],
              "filename": it.document.filename if it.document else (it.evidence.facts.get('filename', '') if it.evidence else ''),
              "invoice_id": it.invoice_document_id, "invoice_amount": it.invoice_amount,
              "decision": it.evidence.decision if it.evidence else "include",
              "kind": it.evidence.kind if it.evidence else "payment_only"} for it in batch.items]
-    return summarize(invoices, rows)
+    check = summarize(invoices, rows)
+    check['substitute_invoices'] = substitutes
+    return check
 
 
 def lines(check):
     result = [f"本批已纳入费用 {check['included_total']:.2f} 元（支付截图 {check['included_payment_total']:.2f} 元，"
               f"仅行程 {check['included_trip_total']:.2f} 元）；已关联发票覆盖 {check['expense_invoice_covered']:.2f} 元。"]
+    if check['substitute_covered_total']:
+        result.append(f"其中用户指定替票已覆盖 {check['substitute_covered_total']:.2f} 元。")
+    for invoice in check.get('substitute_invoices', []):
+        result.append(f"替票 #{invoice['id']} {invoice['filename']}：本批使用 {invoice['used']:.2f} 元，剩余 {invoice['remaining']:.2f} 元。")
     if check['invoice_gap_total']:
         result.append(f"结论：仍有 {check['invoice_gap_total']:.2f} 元费用未获发票覆盖，共 {len(check['invoice_gap_rows'])} 笔，需要补票、关联已有发票或决定暂缓。")
         for row in check['invoice_gap_rows'][:8]:

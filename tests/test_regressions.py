@@ -890,6 +890,178 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(len(batch.items),1)
         self.assertIn('未保存',str(channel.messages))
 
+    def substitute_fixture(self):
+        paid=[80]*16+[100]*7+[85.66]
+        fares=[80]*16+[55]*7+[41.66]
+        for i,value in enumerate(paid):self.document(value,self.now+timedelta(hours=i))
+        rows=[{'n':i+1,'time':(self.now+timedelta(hours=i,minutes=5)).strftime('%Y-%m-%d %H:%M'),
+               'amt':value,'route':f'A{i} → B{i}'} for i,value in enumerate(fares)]
+        self.document(None,kind=M.KIND_ITINERARY,parsed={'rows':rows,'total':1706.66})
+        original=self.document(1706.66,kind=M.KIND_INVOICE)
+        b=self.ready(self.batch())
+        substitute=self.document(378.63,datetime(2026,12,11),kind=M.KIND_INVOICE)
+        return b,original,substitute
+
+    def test_substitute_designation_covers_screenshot_gap_preserves_fees_and_originals(self):
+        from app.services import substitute as SUB, material_check as MC
+        b,original,sub=self.substitute_fixture()
+        self.assertEqual(EX.category_summary(b)['sub_total'],359)
+        before=[(it.id,it.amount,it.invoice_document_id,it.invoice_amount,it.detail) for it in b.items]
+        result=SUB.designate(self.s,b,[sub.id]);self.s.commit()
+        self.assertEqual(result[0]['used'],359)
+        self.assertEqual(result[0]['remaining'],19.63)
+        self.assertEqual(before,[(it.id,it.amount,it.invoice_document_id,it.invoice_amount,it.detail) for it in b.items])
+        self.assertEqual(len(b.items),24)
+        self.assertAlmostEqual(sum(float(SUB.covered(it)) for it in b.items),359)
+        summary=EX.category_summary(b)
+        self.assertEqual(summary['total'],2065.66)
+        self.assertEqual(summary['inv_ledger'],2065.66)
+        self.assertEqual(summary['sub_total'],0)
+        self.assertEqual(summary['substitute_covered'],359)
+        check=MC.for_batch(self.s,b)
+        self.assertEqual(check['invoice_gap_total'],0)
+        self.assertEqual(check['invoice_not_included'],19.63)
+        self.assertEqual(check['substitute_covered_total'],359)
+        SUB.designate(self.s,b,[sub.id]);self.s.commit();B.refresh_review(self.s,b)
+        self.assertEqual(EX.category_summary(b)['substitute_covered'],359)
+        self.assertTrue(all(it.invoice_document_id==original.id for it in b.items))
+
+    def test_substitute_attachment_caption_and_followup_question_are_handled_without_model(self):
+        b,_,sub=self.substitute_fixture();conv=self.conversation(b,state=S.SHEET_REVIEW);channel=Channel()
+        msg=SimpleNamespace(text='这一份作为替票',chat_id='void-chat',user_id='alice',message_id='sub-upload',
+            attachments=[SimpleNamespace(filename=sub.filename,fetch=lambda:b'invoice fixture')])
+        with patch('app.services.ingest.ingest_bytes',return_value=(sub,True)):
+            self.assertEqual(H._on_files(channel,self.s,conv,msg),1)
+        self.assertIn('本批使用 359.00 元，剩余 19.63 元',str(channel.messages))
+        self.assertFalse(b.datasheet_path)
+        self.assertEqual(conv.state,S.CONFIRMING)
+        channel.messages.clear()
+        with patch('app.services.llm.get_client',side_effect=AssertionError('no model')):
+            H._on_text(channel,self.s,conv,self.chat_message('我不是已经发送替票给你了吗？'))
+        self.assertIn('359.00',str(channel.messages));self.assertIn('19.63',str(channel.messages))
+        self.assertNotIn('尚未指定替票',str(channel.messages))
+        channel.messages.clear()
+        H._on_text(channel,self.s,conv,self.chat_message('材料齐全了吗？'))
+        self.assertIn('发票覆盖不足 0 笔',str(channel.messages))
+        self.assertNotIn('发票覆盖不足 8 笔',str(channel.messages))
+
+    def test_substitute_export_includes_allocation_sheet_archive_and_actual_reservation(self):
+        from app.services import substitute as SUB
+        from app.services.invoice_usage import available
+        b,original,sub=self.substitute_fixture();SUB.designate(self.s,b,[sub.id]);self.s.commit()
+        raw=(settings.blob_dir/sub.rel_path).read_bytes()
+        EX.build_datasheet(self.s,b)
+        book=load_workbook(b.datasheet_path)
+        self.assertIn('替票分摊',book.sheetnames)
+        self.assertAlmostEqual(sum(row[3].value for row in list(book['替票分摊'].rows)[1:]),359)
+        rows=EX._rows(b)
+        self.assertTrue(all(r['invoice_amount']==r['amount'] for r in rows))
+        self.assertTrue(any('用户指定替票' in (r['note'] or '') for r in rows))
+        _,manifest,text=EX.build_ledger(self.s,b)
+        self.assertEqual(float(self.s.get(M.BatchInvoiceUse,(b.id,original.id)).amount),1706.66)
+        self.assertEqual(float(self.s.get(M.BatchInvoiceUse,(b.id,sub.id)).amount),359)
+        self.assertEqual(float(available(self.s,sub)),19.63)
+        self.assertEqual(sub.status,M.ST_PARSED)
+        self.assertIn('本批使用 359.00 元，当前剩余 19.63 元',text)
+        archived=list((Path(manifest).parent/'材料').glob('替票_*'))
+        self.assertEqual(len(archived),1)
+        self.assertEqual(archived[0].read_bytes(),raw)
+        self.assertEqual((settings.blob_dir/sub.rel_path).read_bytes(),raw)
+
+    def test_substitute_file_command_and_legacy_upload_question_provide_real_file_choice(self):
+        b,_,sub=self.substitute_fixture();conv=self.conversation(b);channel=Channel()
+        H._on_text(channel,self.s,conv,self.chat_message('我已经发替票了吗？'))
+        self.assertIn(f'发票 {sub.id} 作为替票',str(channel.messages))
+        self.assertEqual(list(self.s.scalars(select(M.BatchSubstituteInvoice))),[])
+        H._on_text(channel,self.s,conv,self.chat_message(f'发票 {sub.id} 作为替票'))
+        self.assertEqual(EX.category_summary(b)['sub_total'],0)
+
+    def test_substitute_role_excludes_accidental_original_match(self):
+        from app.services import substitute as SUB
+        self.document(100);invoice=self.document(100,kind=M.KIND_INVOICE);b=self.ready(self.batch())
+        self.assertEqual(b.items[0].invoice_document_id,invoice.id)
+        SUB.designate(self.s,b,[invoice.id]);self.s.commit()
+        self.assertIsNone(b.items[0].invoice_document_id)
+        self.assertEqual(float(SUB.covered(b.items[0])),100)
+        B.refresh_review(self.s,b)
+        self.assertIsNone(b.items[0].invoice_document_id)
+        self.assertEqual(b.items[0].voucher_type,'替票（已补）')
+        self.assertEqual(EX.category_summary(b)['total'],100)
+
+    def test_multiple_substitutes_cover_only_remaining_gap_and_preserve_unused_amount(self):
+        from app.services import substitute as SUB
+        self.document(100);a=self.document(25,kind=M.KIND_INVOICE);c=self.document(90,kind=M.KIND_INVOICE)
+        b=self.ready(self.batch());SUB.designate(self.s,b,[a.id,c.id]);self.s.commit()
+        summaries=SUB.plan(self.s,b)[1]
+        self.assertEqual([row['used'] for row in summaries],[25,75])
+        self.assertEqual([row['remaining'] for row in summaries],[0,15])
+        self.assertEqual(len(b.items),1)
+        self.assertEqual(EX.category_summary(b)['inv_ledger'],100)
+
+    def test_insufficient_substitute_and_deferred_expense_leave_explicit_gap(self):
+        from app.services import substitute as SUB, material_check as MC
+        self.document(100);self.document(200,self.now+timedelta(hours=1))
+        invoice=self.document(50,kind=M.KIND_INVOICE);b=self.ready(self.batch())
+        SUB.designate(self.s,b,[invoice.id]);self.s.commit()
+        self.assertEqual(MC.for_batch(self.s,b)['invoice_gap_total'],250)
+        RV.decide(self.s,b,[1],'defer');self.s.commit()
+        self.assertEqual(float(SUB.covered(b.items[0])),0)
+        self.assertEqual(float(SUB.covered(b.items[1])),50)
+        self.assertEqual(MC.for_batch(self.s,b)['invoice_gap_total'],150)
+
+    def test_substitute_invoice_budget_is_not_reused_across_drafts(self):
+        from app.services import substitute as SUB
+        from app.services.invoice_usage import available
+        self.document(60);invoice=self.document(100,kind=M.KIND_INVOICE)
+        first=self.ready(self.batch());SUB.designate(self.s,first,[invoice.id]);self.s.commit()
+        self.document(80,self.now+timedelta(days=20))
+        second,_=B.create_batch(self.s,self.now+timedelta(days=19),self.now+timedelta(days=21))
+        self.ready(second);SUB.designate(self.s,second,[invoice.id]);self.s.commit()
+        EX.build_ledger(self.s,first)
+        EX.build_ledger(self.s,second)
+        self.assertEqual(float(self.s.get(M.BatchInvoiceUse,(second.id,invoice.id)).amount),40)
+        self.assertEqual(EX.category_summary(second)['sub_total'],40)
+        self.assertEqual(float(available(self.s,invoice)),0)
+
+    def test_invalid_substitute_designation_changes_nothing_and_does_not_use_payment_as_invoice(self):
+        from app.services import substitute as SUB
+        payment=self.document(100);valid=self.document(50,kind=M.KIND_INVOICE)
+        invalid=self.document(None,kind=M.KIND_INVOICE);b=self.ready(self.batch())
+        for ids in [[payment.id],[valid.id,invalid.id]]:
+            with self.assertRaises(ValueError):SUB.designate(self.s,b,ids)
+            self.s.rollback()
+            self.assertEqual(SUB.invoice_ids(self.s,b),[])
+
+    def test_substitute_reservations_roll_back_if_ledger_render_fails(self):
+        from app.services import substitute as SUB
+        from app.services.invoice_usage import available
+        self.document(100);invoice=self.document(150,kind=M.KIND_INVOICE);b=self.ready(self.batch())
+        SUB.designate(self.s,b,[invoice.id]);self.s.commit()
+        with patch('app.services.export._render_ledger',side_effect=RuntimeError('fixture failure')):
+            with self.assertRaises(RuntimeError):EX.build_ledger(self.s,b)
+        self.assertIsNone(self.s.get(M.BatchInvoiceUse,(b.id,invoice.id)))
+        self.assertEqual(float(available(self.s,invoice)),150)
+        self.assertEqual(float(SUB.covered(b.items[0])),100)
+        self.assertNotEqual(b.status,M.B_DONE)
+
+    def test_substitute_information_is_visible_in_admin_api_and_mobile_summary(self):
+        from app.services import substitute as SUB
+        b,_,sub=self.substitute_fixture();SUB.designate(self.s,b,[sub.id]);self.s.commit()
+        client=TestClient(app);client.cookies.set(auth.COOKIE,auth.make_token('admin'))
+        page=client.get(f'/admin/batches/{b.id}').text
+        self.assertIn('本批使用 359.00 元，剩余 19.63 元',page)
+        self.assertIn('费用缺票金额 0.00',page)
+        response=client.get(f'/batches/{b.id}',headers={'Authorization':'Bearer regression-api-token'}).json()
+        self.assertEqual(response['invoice_check']['substitute_covered_total'],359)
+        self.assertAlmostEqual(sum(it['substitute_amount'] for it in response['items']),359)
+        self.assertIn('已补替票 359.00',str(H._summary_lines(EX.category_summary(b))))
+
+    def test_feishu_rich_file_caption_in_title_is_preserved_for_substitute_intent(self):
+        from app.im.feishu.channel import _post_text, _post_media
+        body={'title':'这一份作为替票','content':[[]],'files':[{'file_key':'file-123','file_name':'invoice.pdf'}]}
+        self.assertEqual(_post_text(body),'这一份作为替票')
+        self.assertEqual(list(_post_media(body)),[('file-123','invoice.pdf')])
+
     def test_platforms_and_identifier_types_are_distinct(self):
         for platform,typ in [('alipay','订单号'),('wechat','订单号'),('alipay','商户订单号')]:
             self.document(10,parsed={'order_no':'12345678','payment_platform':platform,'order_type':typ})

@@ -140,6 +140,9 @@ def _summary_sheet(wb, rows, s):
         "可凭发票抵扣")
     put("凭证", "需替票部分", s.get("n_sub", 0), s["sub_total"],
         "无发票或发票不足额的部分")
+    if s.get('substitute_covered'):
+        put('凭证', '原票覆盖', None, s['original_invoice_covered'])
+        put('凭证', '用户指定替票已覆盖', None, s['substitute_covered'], '已补齐部分，不再计入需替票金额')
     by_cat = defaultdict(lambda: [0, 0.0])
     for r in rows:
         g = by_cat[r.get("category") or "未分类"]

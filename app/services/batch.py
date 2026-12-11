@@ -77,7 +77,7 @@ def _itineraries(docs):
     return out
 
 
-def reconcile(session, start: datetime, end: datetime, *, rejected_pairs=(), confirmed_pairs=()):
+def reconcile(session, start: datetime, end: datetime, *, rejected_pairs=(), confirmed_pairs=(), substitute_invoice_ids=()):
     """按消费周期双向核对，保留单边记录供用户决定。"""
     from . import dedup
     if start > end:
@@ -191,7 +191,8 @@ def reconcile(session, start: datetime, end: datetime, *, rejected_pairs=(), con
                                      "car": trip["car"], "trip_n": trip["n"],
                                      "possible_payments": possible,
                                      "filename": trip["filename"]}})
-    candidates, unmatched = MT.match(candidates, invs)
+    ordinary_invoices = [v for v in invs if v['id'] not in substitute_invoice_ids]
+    candidates, unmatched = MT.match(candidates, ordinary_invoices)
     # 汇总分摊使用确定的行程关系；不再仅凭相近时间覆盖其他凭证。
     plans, alloc_gaps = MT.plan_allocation(candidates, unmatched, itins)
     checks = []
@@ -273,7 +274,8 @@ def ensure_review(session, batch):
                 it.evidence = M.ItemEvidence(kind="unparsed", decision="pending", facts={})
         session.commit()
         return
-    rec = reconcile(session, batch.period_start, batch.period_end)
+    from .substitute import invoice_ids
+    rec = reconcile(session, batch.period_start, batch.period_end, substitute_invoice_ids=invoice_ids(session, batch))
     by_doc = {c["id"]: c for c in rec["candidates"] if isinstance(c["id"], int)}
     old_docs = {it.document_id for it in batch.items if it.document_id}
     for it in batch.items:
@@ -323,7 +325,9 @@ def refresh_review(session, batch, *, commit=True):
                  for it in batch.items if it.document_id and it.amount is not None and it.occurred_at
                  and it.evidence and it.evidence.trip_key and it.evidence.decision == "include"
                  and (it.evidence.facts.get("pair_confirmed") or it.evidence.kind == "amount_mismatch")]
-    rec = reconcile(session, batch.period_start, batch.period_end, rejected_pairs=rejected, confirmed_pairs=confirmed)
+    from . import substitute as SUB
+    rec = reconcile(session, batch.period_start, batch.period_end, rejected_pairs=rejected, confirmed_pairs=confirmed,
+                    substitute_invoice_ids=SUB.invoice_ids(session, batch))
     by_doc = {it.document_id: it for it in batch.items if it.document_id}
     by_trip = {it.evidence.trip_key: it for it in batch.items
                if not it.document_id and it.evidence and it.evidence.trip_key}
@@ -383,6 +387,7 @@ def refresh_review(session, batch, *, commit=True):
                                    "linked_to": matched_trips[item.evidence.trip_key]}
     batch.datasheet_path = None
     session.flush()
+    SUB.rebalance(session, batch)
     if commit:
         session.commit()
 
@@ -401,6 +406,7 @@ def mark_used(session, batch: M.Batch, *, commit=True):
     items = selected(batch)
     ids = {it.document_id for it in items if it.document_id}
     ids |= {it.invoice_document_id for it in items if it.invoice_document_id}
+    ids |= {row.document_id for it in items for row in it.substitutes}
     ids |= set(session.scalars(select(M.PaymentDuplicate.document_id).where(
         M.PaymentDuplicate.canonical_id.in_(ids))))
     for d in session.scalars(select(M.Document).where(M.Document.id.in_(ids))):

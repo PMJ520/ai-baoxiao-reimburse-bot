@@ -150,9 +150,27 @@ class ExpenseItem(Base):
     invoice: Mapped["Document | None"] = relationship(foreign_keys=[invoice_document_id])
     evidence: Mapped["ItemEvidence | None"] = relationship(
         cascade="all, delete-orphan", uselist=False, lazy="selectin")
+    substitutes: Mapped[list["SubstituteAllocation"]] = relationship(
+        cascade="all, delete-orphan", lazy="selectin")
 
     __table_args__ = (UniqueConstraint("batch_id", "document_id",
                                        name="uq_item_batch_doc"),)
+
+
+class BatchSubstituteInvoice(Base):
+    """用户明确指定的本批替票，不参与本批原票自动匹配。"""
+    __tablename__ = "batch_substitute_invoices"
+    batch_id: Mapped[int] = mapped_column(ForeignKey("batches.id"), primary_key=True)
+    document_id: Mapped[int] = mapped_column(ForeignKey("documents.id"), primary_key=True)
+
+
+class SubstituteAllocation(Base):
+    """一笔费用可以同时由原票和多张替票覆盖，分别留存来源。"""
+    __tablename__ = "substitute_allocations"
+    item_id: Mapped[int] = mapped_column(ForeignKey("expense_items.id"), primary_key=True)
+    document_id: Mapped[int] = mapped_column(ForeignKey("documents.id"), primary_key=True)
+    amount: Mapped[float] = mapped_column(Money)
+    invoice: Mapped["Document"] = relationship(lazy="selectin")
 
 
 class ItemEvidence(Base):
