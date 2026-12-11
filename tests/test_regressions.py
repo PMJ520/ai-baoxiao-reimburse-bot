@@ -597,7 +597,8 @@ class RegressionTests(unittest.TestCase):
         b=self.ready(self.batch());conv=self.conversation(b);channel=Channel()
         H._export(channel,self.s,conv,self.chat_message('确认'))
         self.assertFalse(any(len(m)==3 and m[1] in paths for m in channel.messages))
-        self.assertIn('金额：主件 10.00 元；副件 11.00 元',str(channel.messages))
+        self.assertIn('主件：10.00 元',str(channel.messages))
+        self.assertIn('副件：11.00 元',str(channel.messages))
         self.assertIn('差额（副件－主件）+1.00 元',str(channel.messages))
         self.assertNotIn('conflict_files_sent',conv.context)
         H._on_text(channel,self.s,conv,self.chat_message('查看复核原件'))
@@ -707,18 +708,187 @@ class RegressionTests(unittest.TestCase):
         self.assertIsNone(conflict['canonical_platform'])
         self.assertEqual(conflict['duplicate_platform'],'alipay')
         text='\n'.join(H._conflict_text(conflict))
-        for value in ['订单号：主件 2026070122001234567890；副件 2026070122001234567890',
-                      '支付平台：主件 未识别；副件 alipay','编号类型：主件 未识别；副件 订单号',
-                      '商户：主件 滴滴；副件 未识别','相差 120 秒','+0.00 元',
+        for value in ['订单号：2026070122001234567890', '【两份一致】', '【信息待补】',
+                      '副件：alipay','副件：订单号','主件：滴滴','副件：未识别','相差 120 秒','金额：10.00 元',
                       '消费时间不同','支付平台或订单编号类型不明确']:
             self.assertIn(value,text)
         before=(original.amount,duplicate.amount)
         conflict['duplicate_amount']=None;conflict['duplicate_time']=None
         text='\n'.join(H._conflict_text(conflict))
-        self.assertIn('副件 未识别',text)
+        self.assertIn('副件：未识别',text)
         self.assertIn('差额未知',text)
         self.assertIn('时间差未知',text)
         self.assertEqual(before,(original.amount,duplicate.amount))
+
+    def order_pair(self, number='ORDER-CHAT-123', when=None):
+        parsed={'order_no':number,'order_type':'订单号','payment_platform':'alipay'}
+        return (self.document(10,when=when or self.now,parsed=parsed),
+                self.document(11,when=when or self.now,parsed=parsed))
+
+    def test_phone_confirmation_exact_screenshot_resolves_and_resumes_blocked_sheet(self):
+        parsed={'order_no':'2026091523001427991426335973'}
+        first=self.document(36.9,parsed=parsed);second=self.document(36.9,parsed=parsed)
+        originals=[(settings.blob_dir/d.rel_path).read_bytes() for d in [first,second]]
+        b=self.ready(self.batch());conv=self.conversation(b);channel=Channel()
+        H._export(channel,self.s,conv,self.chat_message('确认'))
+        self.assertTrue(self.s.get(M.PaymentDuplicate,second.id).conflict)
+        channel.messages.clear()
+        with patch('app.services.llm.get_client',side_effect=AssertionError('must not use model')):
+            H._on_text(channel,self.s,conv,self.chat_message('确认「同一交易」'))
+        self.assertTrue(self.s.get(M.PaymentDuplicate,second.id).confirmed)
+        self.assertFalse(self.s.get(M.PaymentDuplicate,second.id).conflict)
+        self.assertEqual(conv.state,S.SHEET_REVIEW)
+        self.assertTrue(Path(b.datasheet_path).is_file())
+        self.assertEqual(len(RV.selected(b)),1)
+        self.assertIn('每组只计一次',str(channel.messages))
+        self.assertNotIn('请在后台',str(channel.messages))
+        self.assertEqual(originals,[(settings.blob_dir/d.rel_path).read_bytes() for d in [first,second]])
+        self.assertEqual(list(self.s.scalars(select(M.ReimbursementClaim))),[])
+        self.assertEqual(b.items[0].evidence.facts['order_reviews'],[{'duplicate_id':second.id,'action':'same'}])
+
+    def test_phone_confirmation_before_export_only_saves_decision(self):
+        _,duplicate=self.order_pair();b=self.ready(self.batch());conv=self.conversation(b);channel=Channel()
+        H._on_text(channel,self.s,conv,self.chat_message('材料齐全了吗？'))
+        with patch('app.conversation.handlers._export') as export:
+            H._on_text(channel,self.s,conv,self.chat_message('是同一笔交易'))
+            export.assert_not_called()
+        self.assertTrue(self.s.get(M.PaymentDuplicate,duplicate.id).confirmed)
+        self.assertIn('回复「确认」生成通用表',str(channel.messages))
+
+    def test_phone_multiple_conflicts_need_target_and_can_resolve_by_candidate_or_file(self):
+        _,a=self.order_pair();_,bdoc=self.order_pair('ORDER-CHAT-456',self.now+timedelta(hours=1))
+        batch=self.ready(self.batch());conv=self.conversation(batch);channel=Channel()
+        H._on_text(channel,self.s,conv,self.chat_message('确认同一交易'))
+        self.assertIn('多组冲突',str(channel.messages))
+        self.assertTrue(self.s.get(M.PaymentDuplicate,a.id).conflict)
+        self.assertTrue(self.s.get(M.PaymentDuplicate,bdoc.id).conflict)
+        H._on_text(channel,self.s,conv,self.chat_message('第1笔确认为同一交易'))
+        self.assertTrue(self.s.get(M.PaymentDuplicate,a.id).confirmed)
+        self.assertTrue(self.s.get(M.PaymentDuplicate,bdoc.id).conflict)
+        H._on_text(channel,self.s,conv,self.chat_message(f'副文件 #{bdoc.id} 同一交易'))
+        self.assertTrue(self.s.get(M.PaymentDuplicate,bdoc.id).confirmed)
+
+    def test_phone_distinct_transactions_become_separate_pending_candidates(self):
+        first,second=self.order_pair();batch=self.ready(self.batch());conv=self.conversation(batch);channel=Channel()
+        old_detail=batch.items[0].detail
+        with patch('app.conversation.handlers._export') as export:
+            H._on_text(channel,self.s,conv,self.chat_message('候选1不同交易'))
+            export.assert_not_called()
+        self.assertIsNone(self.s.get(M.PaymentDuplicate,second.id))
+        self.assertTrue(second.parsed['_distinct_order'])
+        self.assertEqual({it.document_id for it in batch.items},{first.id,second.id})
+        second_item=next(it for it in batch.items if it.document_id==second.id)
+        self.assertEqual(second_item.evidence.decision,'pending')
+        self.assertEqual(batch.items[0].detail,old_detail)
+        self.assertIn('是否纳入',str(channel.messages))
+
+    def test_phone_confirmation_cannot_target_another_batch_or_change_void_batch(self):
+        from app.services.batch_lifecycle import void_batch
+        _,duplicate=self.order_pair();batch=self.ready(self.batch());conv=self.conversation(batch)
+        _,outside=self.order_pair('ORDER-OUTSIDE',self.now+timedelta(days=20));dedup.sync(self.s);self.s.commit()
+        channel=Channel();H._on_text(channel,self.s,conv,self.chat_message(f'副文件 {outside.id} 同一交易'))
+        self.assertIn('不在本批',str(channel.messages))
+        self.assertFalse(self.s.get(M.PaymentDuplicate,outside.id).confirmed)
+        void_batch(self.s,batch)
+        with self.assertRaisesRegex(ValueError,'已作废'):
+            RV.resolve_order_conflicts(self.s,batch,'same')
+        self.s.rollback()
+        self.assertFalse(self.s.get(M.PaymentDuplicate,duplicate.id).confirmed)
+
+    def test_phone_bulk_confirmation_rolls_back_all_if_one_resolution_fails(self):
+        _,a=self.order_pair();_,bdoc=self.order_pair('ORDER-CHAT-456',self.now+timedelta(hours=1))
+        batch=self.ready(self.batch());conv=self.conversation(batch);channel=Channel()
+        original=dedup.resolve;calls=[]
+        def resolve(*args,**kwargs):
+            calls.append(args[1])
+            if len(calls)==2:raise RuntimeError('fixture second resolution failed')
+            return original(*args,**kwargs)
+        with patch('app.services.dedup.resolve',side_effect=resolve):
+            H._on_text(channel,self.s,conv,self.chat_message('确认全部同一交易'))
+        self.s.expire_all()
+        self.assertFalse(self.s.get(M.PaymentDuplicate,a.id).confirmed)
+        self.assertFalse(self.s.get(M.PaymentDuplicate,bdoc.id).confirmed)
+        self.assertIn('未保存',str(channel.messages))
+        H._on_text(channel,self.s,conv,self.chat_message('确认全部同一交易'))
+        self.assertTrue(self.s.get(M.PaymentDuplicate,a.id).confirmed)
+        self.assertTrue(self.s.get(M.PaymentDuplicate,bdoc.id).confirmed)
+
+    def test_phone_confirmation_rechecks_changed_data_against_shown_comparison(self):
+        _,duplicate=self.order_pair();batch=self.ready(self.batch());conv=self.conversation(batch);channel=Channel()
+        H._on_text(channel,self.s,conv,self.chat_message('材料齐全了吗？'))
+        duplicate.amount=25;self.s.commit()
+        H._on_text(channel,self.s,conv,self.chat_message('确认同一交易'))
+        self.assertFalse(self.s.get(M.PaymentDuplicate,duplicate.id).confirmed)
+        self.assertIn('复核数据已变化',str(channel.messages))
+        self.assertIn('25.00 元',str(channel.messages))
+        H._on_text(channel,self.s,conv,self.chat_message('确认同一交易'))
+        self.assertTrue(self.s.get(M.PaymentDuplicate,duplicate.id).confirmed)
+        self.assertEqual(float(batch.items[0].amount),10)
+
+    def test_phone_repeat_confirmation_is_idempotent(self):
+        _,duplicate=self.order_pair();batch=self.ready(self.batch());conv=self.conversation(batch);channel=Channel()
+        H._on_text(channel,self.s,conv,self.chat_message('确认同一交易'))
+        before=list(batch.items[0].evidence.facts['order_reviews'])
+        with patch('app.conversation.handlers._export') as export:
+            H._on_text(channel,self.s,conv,self.chat_message('确认同一交易'))
+            export.assert_not_called()
+        self.assertEqual(batch.items[0].evidence.facts['order_reviews'],before)
+        self.assertTrue(self.s.get(M.PaymentDuplicate,duplicate.id).confirmed)
+        self.assertIn('无需重复确认',str(channel.messages))
+
+    def test_failed_comparison_delivery_does_not_authorize_blind_confirmation(self):
+        _,duplicate=self.order_pair();batch=self.ready(self.batch());conv=self.conversation(batch)
+        class RefusedPostChannel(Channel):
+            def send_post(self,*args):self.messages.append(args);return False
+        channel=RefusedPostChannel()
+        H._on_text(channel,self.s,conv,self.chat_message('材料齐全了吗？'))
+        self.assertEqual(conv.context['order_review_prompt'],[])
+        H._on_text(channel,self.s,conv,self.chat_message('确认同一交易'))
+        self.assertFalse(self.s.get(M.PaymentDuplicate,duplicate.id).confirmed)
+
+    def test_generic_confirmation_and_questions_never_resolve_order_identity(self):
+        _,duplicate=self.order_pair();batch=self.ready(self.batch());conv=self.conversation(batch);channel=Channel()
+        H._on_text(channel,self.s,conv,self.chat_message('确认'))
+        self.assertFalse(self.s.get(M.PaymentDuplicate,duplicate.id).confirmed)
+        for text in ['确认同一交易吗？','不要确认同一交易','如果是同一交易怎么办']:
+            self.assertFalse(H._order_review_command(channel,self.s,conv,self.chat_message(text)))
+        self.assertFalse(self.s.get(M.PaymentDuplicate,duplicate.id).confirmed)
+
+    def test_order_comparison_mobile_sections_deduplicate_identical_long_fields(self):
+        number='2026091523001427991426335973'
+        parsed={'order_no':number}
+        self.document(36.9,parsed=parsed);self.document(36.9,parsed=parsed)
+        batch=self.ready(self.batch());conv=self.conversation(batch);channel=Channel()
+        H._export(channel,self.s,conv,self.chat_message('确认'))
+        cards=[m for m in channel.messages if len(m)==3 and m[1].startswith('订单复核 ·')]
+        self.assertEqual(len(cards),1)
+        text='\n'.join(cards[0][2])
+        self.assertEqual(text.count(number),1)
+        self.assertIn('【两份一致】',text);self.assertIn('【信息待补】',text);self.assertIn('【手机处理】',text)
+        self.assertNotIn('【存在差异】',text)
+        self.assertNotIn('请在后台',str(channel.messages))
+        self.assertEqual(str(channel.messages).count('上次生成请求已停止'),1)
+
+    def test_feishu_send_post_preserves_mobile_sections_and_returns_delivery_result(self):
+        from app.im.feishu.channel import FeishuChannel
+        channel=FeishuChannel.__new__(FeishuChannel)
+        lines=['【存在差异】','主件：10.00 元\n副件：11.00 元','','【手机处理】','确认同一交易']
+        with patch.object(channel,'_send',return_value=False) as send:
+            self.assertFalse(channel.send_post('chat','订单复核',lines))
+            content=send.call_args.args[2]['zh_cn']
+            self.assertEqual(content['title'],'订单复核')
+            self.assertEqual([row[0]['text'] for row in content['content']],lines)
+        with patch.object(channel,'_send',return_value=False):self.assertFalse(channel.send_text('chat','test'))
+
+    def test_distinct_resolution_rolls_back_if_refresh_fails(self):
+        _,duplicate=self.order_pair();batch=self.ready(self.batch());conv=self.conversation(batch);channel=Channel()
+        with patch('app.services.batch.refresh_review',side_effect=RuntimeError('fixture refresh failed')):
+            H._on_text(channel,self.s,conv,self.chat_message('确认不同交易'))
+        self.s.expire_all()
+        self.assertFalse(duplicate.parsed.get('_distinct_order'))
+        self.assertTrue(self.s.get(M.PaymentDuplicate,duplicate.id).conflict)
+        self.assertEqual(len(batch.items),1)
+        self.assertIn('未保存',str(channel.messages))
 
     def test_platforms_and_identifier_types_are_distinct(self):
         for platform,typ in [('alipay','订单号'),('wechat','订单号'),('alipay','商户订单号')]:

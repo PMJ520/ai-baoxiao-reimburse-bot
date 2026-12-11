@@ -338,6 +338,50 @@ def order_conflicts(session, batch):
     return rows
 
 
+def order_conflict_signature(row):
+    fields = ('seq', 'canonical_id', 'duplicate_id', 'canonical_amount', 'duplicate_amount',
+              'canonical_time', 'duplicate_time', 'canonical_order_no', 'duplicate_order_no',
+              'canonical_platform', 'duplicate_platform', 'canonical_order_type', 'duplicate_order_type')
+    return {key: row[key].isoformat() if isinstance(row[key], datetime) else row[key] for key in fields}
+
+
+def resolve_order_conflicts(session, batch, action, *, seq=None, duplicate_id=None, all_conflicts=False, expected=None):
+    """聊天复核仅作用于本批当前冲突；指定不明确或中途失败时整组不生效。"""
+    ensure_editable(batch, session=session)
+    if action not in ('same', 'distinct'):
+        raise ValueError('请选择同一交易或不同交易')
+    session.expire_all()
+    dedup.sync(session)
+    conflicts = order_conflicts(session, batch)
+    if not conflicts:
+        raise ValueError('当前已没有待处理的订单冲突，无需重复确认')
+    choices = [row for row in conflicts if (seq is None or row['seq'] == seq)
+               and (duplicate_id is None or row['duplicate_id'] == duplicate_id)]
+    if not choices:
+        raise ValueError('指定的候选或副文件不在本批待复核冲突中，请查看当前冲突清单')
+    if len(choices) > 1 and not all_conflicts:
+        example = choices[0]['duplicate_id']
+        raise ValueError(f'当前对应多组冲突，请写明「副文件 {example} 同一交易」或「副文件 {example} 不同交易」；全部处理需明确说「确认全部同一交易」')
+    if expected is not None:
+        shown = {row['duplicate_id']: row for row in expected}
+        if any(shown.get(row['duplicate_id']) != order_conflict_signature(row) for row in choices):
+            raise ValueError('复核数据已变化，请按最新对照重新确认')
+    # 预检完目标后再修改，刷新不同交易候选也纳入同一事务。
+    for row in choices:
+        dedup.resolve(session, row['duplicate_id'], action, commit=False)
+        item = next(it for it in batch.items if it.seq == row['seq'])
+        if item.evidence:
+            reviews = list(item.evidence.facts.get('order_reviews') or [])
+            reviews.append({'duplicate_id': row['duplicate_id'], 'action': action})
+            item.evidence.facts = {**item.evidence.facts, 'order_reviews': reviews}
+    batch.datasheet_path = None
+    if action == 'distinct':
+        from .batch import refresh_review
+        refresh_review(session, batch, commit=False)
+    session.flush()
+    return choices
+
+
 def validate(session, batch, *, people=False):
     if batch.status == M.B_VOID:
         return ["该草稿已作废，不能出表，请重新整理材料"]
@@ -387,7 +431,7 @@ def validate(session, batch, *, people=False):
                 errors.append(prefix + "与本批其他条目为同一笔支付")
             seen.add(root)
             if dedup.problems(session, root):
-                errors.append(prefix + "存在相同订单号的冲突原件，请在文件详情复核")
+                errors.append(prefix + "存在相同订单号的冲突原件，请回复「候选 " + str(it.seq) + " 同一交易」或指定副文件确认不同交易")
             doc = session.get(M.Document, root)
             if doc.status in (M.ST_USED, M.ST_EXCLUDED) and batch.status != M.B_DONE:
                 errors.append(prefix + "的支付凭证已报销或已排除")

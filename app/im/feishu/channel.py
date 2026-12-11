@@ -37,13 +37,13 @@ class FeishuChannel:
 
     # ---------- 发送 ----------
     def send_text(self, chat_id, text):
-        self._send(chat_id, "text", {"text": text})
+        return self._send(chat_id, "text", {"text": text})
 
     def send_post(self, chat_id, title, lines):
         """富文本。逐项确认这类长内容用它比纯文本可读。"""
         content = {"zh_cn": {"title": title,
                              "content": [[{"tag": "text", "text": l}] for l in lines]}}
-        self._send(chat_id, "post", content)
+        return self._send(chat_id, "post", content)
 
     def _send(self, chat_id, msg_type, content):
         req = CreateMessageRequest.builder().receive_id_type("chat_id").request_body(

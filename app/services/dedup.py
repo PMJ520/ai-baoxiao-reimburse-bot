@@ -109,7 +109,7 @@ def problems(session, doc_id):
         M.PaymentDuplicate.canonical_id == root, M.PaymentDuplicate.conflict.is_(True))))
 
 
-def resolve(session, doc_id, action):
+def resolve(session, doc_id, action, *, commit=True):
     link = session.get(M.PaymentDuplicate, doc_id)
     doc = session.get(M.Document, doc_id)
     if not link or not doc:
@@ -124,4 +124,6 @@ def resolve(session, doc_id, action):
     if (doc.parse_error or "").startswith("订单号与文件 #"):
         doc.parse_error = None
         doc.status = (M.ST_PARSED if doc.amount is not None and doc.occurred_at else M.ST_NEEDS_REVIEW)
-    session.commit()
+    session.flush()
+    if commit:
+        session.commit()

@@ -308,7 +308,7 @@ def ensure_review(session, batch):
     session.commit()
 
 
-def refresh_review(session, batch):
+def refresh_review(session, batch, *, commit=True):
     """补传材料后刷新未完成批次，保留候选序号、明细及人工决定。"""
     from .review import ensure_editable
     ensure_editable(batch, session=session)
@@ -382,7 +382,9 @@ def refresh_review(session, batch):
             item.evidence.facts = {**item.evidence.facts,
                                    "linked_to": matched_trips[item.evidence.trip_key]}
     batch.datasheet_path = None
-    session.commit()
+    session.flush()
+    if commit:
+        session.commit()
 
 
 def _voucher(paid, covered):
