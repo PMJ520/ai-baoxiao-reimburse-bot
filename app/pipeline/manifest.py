@@ -72,7 +72,7 @@ def _by_cat(rows):
 
 
 def build_text(rows, s, cfg, ledger_name, excluded=(), todo_fields=(), n_docs=0,
-               n_shots=None, materials_dir=None):
+               n_shots=None, materials_dir=None, embedded_pdfs=None):
     dates = sorted(r["date"] for r in rows)
 
     L = [LINE, "                    费用报销 · 交付清单", LINE, "",
@@ -112,7 +112,14 @@ def build_text(rows, s, cfg, ledger_name, excluded=(), todo_fields=(), n_docs=0,
         for (amt, kind), n in s["need"]:
             L.append("      " + rpad(money(amt), 10) + f" 元 x {n} 张   {kind}")
         L.append("")
-    if s["invoices"]:
+    if embedded_pdfs:
+        L.append(f"  [完成] {len(embedded_pdfs)} 份 PDF 原件已嵌入台账")
+        L.append("        打开对应工作表，双击 PDF 文件图标；原件副本仍保留在材料目录。")
+        for doc in embedded_pdfs:
+            which = '、'.join(map(str, doc['rows']))
+            L.append(f"        「{doc['sheet']}」 {doc['filename']}（{doc['role']}，费用第 {which} 行）")
+        L.append("")
+    elif embedded_pdfs is None and s["invoices"]:
         L.append("  [ ] 发票 PDF 入表")
         L.append(f"        把下面 {len(s['invoices'])} 个文件拖入台账的「发票」工作表")
         if materials_dir:

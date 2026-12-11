@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from pdf_fixture import pdf_bytes
 
 # 导入配置前固定隔离目录，避免接触开发者的真实数据库。
 _BOOT = tempfile.TemporaryDirectory(prefix='expense-hub-tests-')
@@ -64,7 +65,7 @@ class RegressionTests(unittest.TestCase):
         filename = f'file-{self.counter}.png' if kind == M.KIND_PAYMENT else f'file-{self.counter}.pdf'
         path = settings.blob_dir / filename
         if kind == M.KIND_PAYMENT: Image.new('RGB', (12, 20), 'white').save(path)
-        else: path.write_bytes(b'fixture-original')
+        else: path.write_bytes(pdf_bytes(label=f'Document {self.counter}'))
         d = M.Document(sha256=hashlib.sha256(str(self.counter).encode()).hexdigest(),
             filename=filename, rel_path=filename, kind=kind, status=status, amount=amount,
             occurred_at=self.now if when == 'default' else when, parsed=parsed or {})
@@ -967,6 +968,118 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(len(archived),1)
         self.assertEqual(archived[0].read_bytes(),raw)
         self.assertEqual((settings.blob_dir/sub.rel_path).read_bytes(),raw)
+
+    def embedded_pdfs(self, path):
+        import zipfile
+        from app.pipeline.ole_package import extract_pdf
+        with zipfile.ZipFile(path) as archive:
+            return [extract_pdf(archive.read(key)) for key in archive.namelist()
+                    if key.startswith('xl/embeddings/expensePdfOle')]
+
+    def test_pdf_originals_of_invoice_substitute_and_itinerary_are_embedded_in_both_exports(self):
+        from app.services import substitute as SUB
+        b,original,sub=self.substitute_fixture()
+        SUB.designate(self.s,b,[sub.id]);self.s.commit()
+        docs=EX._pdf_documents(self.s,b)
+        self.assertEqual(len(docs),3)
+        self.assertEqual(next(d.rows for d in docs if d.document_id==original.id),tuple(range(1,25)))
+        self.assertEqual(next(d.rows for d in docs if d.document_id==sub.id),tuple(range(17,25)))
+        expected={d.path.read_bytes() for d in docs}
+        summary=EX.category_summary(b)
+        sheet=EX.build_datasheet(self.s,b)
+        self.assertEqual(set(self.embedded_pdfs(sheet)),expected)
+        self.assertEqual(len(self.embedded_pdfs(sheet)),3)
+        book=load_workbook(sheet)
+        self.assertIn('行程单',book.sheetnames)
+        self.assertEqual(len(book['报销明细']._images),24)
+        book.close()
+        # 再生成从干净底稿开始，不在已含 OLE 的文件上用 openpyxl 重存。
+        EX.build_datasheet(self.s,b)
+        self.assertEqual(len(self.embedded_pdfs(sheet)),3)
+        ledger,_,text=EX.build_ledger(self.s,b)
+        self.assertEqual(set(self.embedded_pdfs(ledger)),expected)
+        self.assertEqual(EX.category_summary(b),summary)
+        self.assertIn('3 份 PDF 原件已嵌入台账',text)
+        self.assertNotIn('拖入',text)
+
+    def test_pdf_collection_uses_contiguous_export_rows_and_excludes_unused_materials(self):
+        for i in range(3):self.document(10,self.now+timedelta(hours=i))
+        trip=self.trips(3)
+        used=self.document(30,kind=M.KIND_INVOICE)
+        unused=self.document(999,kind=M.KIND_INVOICE)
+        b=self.ready(self.batch())
+        RV.decide(self.s,b,[2],'defer');self.s.commit()
+        docs=EX._pdf_documents(self.s,b)
+        self.assertEqual({d.document_id for d in docs},{trip.id,used.id})
+        self.assertNotIn(unused.id,{d.document_id for d in docs})
+        self.assertTrue(all(d.rows==(1,2) for d in docs))
+        sheet=EX.build_datasheet(self.s,b)
+        self.assertEqual(len(self.embedded_pdfs(sheet)),2)
+
+    def test_missing_pdf_export_fails_without_marking_done_or_reserving_invoice(self):
+        self.document(10);self.trips(1)
+        invoice=self.document(10,kind=M.KIND_INVOICE)
+        b=self.ready(self.batch())
+        (settings.blob_dir/invoice.rel_path).unlink()
+        with self.assertRaisesRegex(ValueError,'PDF 原件.*缺失'):
+            EX.build_datasheet(self.s,b)
+        self.assertFalse(b.datasheet_path)
+        self.assertEqual(self.s.get(M.DatasheetExport,b.id).status,'failed')
+        self.assertFalse((settings.out_dir/f'batch-{b.id}'/'报销明细表.xlsx').exists())
+        with self.assertRaisesRegex(ValueError,'PDF 原件.*缺失'):
+            EX.build_ledger(self.s,b)
+        self.assertNotEqual(b.status,M.B_DONE)
+        self.assertFalse(b.ledger_path)
+        self.assertIsNone(self.s.get(M.BatchInvoiceUse,(b.id,invoice.id)))
+        self.assertEqual(list(self.s.scalars(select(M.ReimbursementClaim))),[])
+        self.assertFalse((settings.out_dir/f'batch-{b.id}'/'费用报销台账.xlsx').exists())
+
+    def test_failed_pdf_regeneration_keeps_last_complete_file_and_reports_failure(self):
+        self.document(10);invoice=self.document(10,kind=M.KIND_INVOICE)
+        b=self.ready(self.batch());sheet=EX.build_datasheet(self.s,b)
+        previous=Path(sheet).read_bytes()
+        (settings.blob_dir/invoice.rel_path).write_bytes(b'broken original')
+        with self.assertRaisesRegex(ValueError,'无法嵌入'):
+            EX.build_datasheet(self.s,b)
+        self.assertEqual(Path(sheet).read_bytes(),previous)
+        from app.services.export_status import report
+        self.assertFalse(report(self.s,b)['available'])
+        self.assertEqual(report(self.s,b)['status'],'failed')
+
+    def test_custom_ledger_preserves_template_main_sheet_and_wps_payment_screenshots(self):
+        import zipfile
+        from app.pipeline.template_spec import TemplateSpec,ColumnSpec
+        self.document(10);invoice=self.document(10,kind=M.KIND_INVOICE)
+        b=self.ready(self.batch())
+        spec=TemplateSpec('测试模版',sheet_name='发票',columns=[ColumnSpec('A',source='amount')],
+                          image_sheet={'name':'支付截图','per_row':20,'mode':'dispimg'})
+        template=M.Template(name='测试模版',kind='custom',spec=spec.to_dict())
+        self.s.add(template);self.s.flush();b.template_id=template.id;self.s.commit()
+        ledger,_,text=EX.build_ledger(self.s,b)
+        self.assertEqual(self.embedded_pdfs(ledger),[(settings.blob_dir/invoice.rel_path).read_bytes()])
+        with zipfile.ZipFile(ledger) as archive:
+            self.assertIn('xl/cellimages.xml',archive.namelist())
+            self.assertIn('xl/media/image1.jpeg',archive.namelist())
+        book=load_workbook(ledger)
+        self.assertEqual(book['发票']['A2'].value,10)
+        self.assertIn('发票原件',book.sheetnames)
+        book.close()
+        self.assertIn('「发票原件」',text)
+
+    def test_payment_pdf_is_embedded_without_entering_image_conversion(self):
+        payment=self.document(10)
+        payment.filename='支付凭证.pdf';payment.rel_path='payment.pdf'
+        raw=pdf_bytes(label='Payment original')
+        (settings.blob_dir/payment.rel_path).write_bytes(raw)
+        self.s.commit();b=self.ready(self.batch())
+        with patch.object(EX.L,'make_thumb',side_effect=AssertionError('PDF must stay original')):
+            sheet=EX.build_datasheet(self.s,b)
+            ledger=EX.build_ledger(self.s,b)[0]
+        self.assertEqual(self.embedded_pdfs(sheet),[raw])
+        self.assertEqual(self.embedded_pdfs(ledger),[raw])
+        book=load_workbook(sheet)
+        self.assertEqual(book['支付凭证']['C2'].value,'支付凭证')
+        book.close()
 
     def test_substitute_file_command_and_legacy_upload_question_provide_real_file_choice(self):
         b,_,sub=self.substitute_fixture();conv=self.conversation(b);channel=Channel()

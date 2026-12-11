@@ -149,7 +149,7 @@ def build_ledger(rows, images, cfg, out_path):
         ws2.row_dimensions[img_row].height = 231
         ws2.row_dimensions[amt_row].height = 18
 
-    wb.create_sheet("发票")          # 按约定留空，发票 PDF 由人工拖入
+    wb.create_sheet("发票")          # 服务在全部保存完成后写入 PDF 原件对象。
 
     wb.save(out_path)
     if ids:

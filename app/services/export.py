@@ -7,6 +7,7 @@
 import logging
 import os
 import shutil
+import tempfile
 
 from sqlalchemy.exc import IntegrityError
 from datetime import date, datetime
@@ -19,6 +20,7 @@ from ..pipeline import datasheet as DS
 from ..pipeline import ledger as L
 from ..pipeline import renderer as RD
 from ..pipeline import manifest as MF
+from ..pipeline import pdf_objects as PDF
 
 log = logging.getLogger(__name__)
 
@@ -74,6 +76,8 @@ def _images(rows, cache_dir):
         if not doc or not r.get("shot"):
             continue
         src = storage.abs_path(doc.rel_path)
+        if src.suffix.lower() == '.pdf':
+            continue  # 支付 PDF 同样保留原件对象，不经过图片缩略流程。
         if not src.exists():
             continue
         try:
@@ -235,6 +239,36 @@ def _invoice_list(batch):
     return out
 
 
+def _pdf_documents(session, batch):
+    """仅收集已纳入费用实际使用的 PDF；整份原件只嵌入一次，汇总连续导出行号。"""
+    from .batch import trip_info
+
+    documents = {}
+
+    def add(doc, role, group, row):
+        if doc is None or Path(doc.rel_path).suffix.lower() != '.pdf':
+            return
+        record = documents.setdefault(doc.id, {'doc': doc, 'roles': [], 'group': group, 'rows': set()})
+        if role not in record['roles']:
+            record['roles'].append(role)
+        record['rows'].add(row)
+
+    items = sorted(RV.selected(batch), key=lambda it: (it.occurred_at, it.seq))
+    trips = trip_info(session, batch) if any(not item.evidence for item in items) else {}
+    for row, item in enumerate(items, 1):
+        add(item.document, '支付凭证', '支付凭证', row)
+        add(item.invoice, '发票', '发票', row)
+        for share in item.substitutes:
+            add(share.invoice, '替票', '发票', row)
+        trip_id = (item.evidence.itinerary_document_id if item.evidence
+                   else trips.get(item.seq, {}).get('itinerary_doc_id'))
+        if trip_id:
+            add(session.get(M.Document, trip_id), '行程单', '行程单', row)
+    return [PDF.PdfObject(doc_id, r['doc'].filename, storage.abs_path(r['doc'].rel_path),
+                          '、'.join(r['roles']), tuple(sorted(r['rows'])), r['group'])
+            for doc_id, r in documents.items()]
+
+
 def category_summary(batch):
     """按类别的笔数与金额，外加凭证口径的合计。
 
@@ -271,9 +305,14 @@ def _build_datasheet(session, batch: M.Batch):
     images = _images(rows, str(cache))
     sheet = out_dir / "报销明细表.xlsx"
     st = MF.settle(rows, _invoice_list(batch))
-    DS.build(_datasheet_rows(rows), images, st, str(sheet), cache_dir=str(cache))
-    _review_sheet(batch, sheet)
-    _substitute_sheet(batch, sheet)
+    with tempfile.TemporaryDirectory(prefix='.datasheet-', dir=out_dir) as stage:
+        temporary = Path(stage) / sheet.name
+        DS.build(_datasheet_rows(rows), images, st, str(temporary), cache_dir=str(cache))
+        _review_sheet(batch, temporary)
+        _substitute_sheet(batch, temporary)
+        # 必须在所有 openpyxl 保存之后执行，避免其丢弃 OLE/VML 等未建模部件。
+        PDF.embed_pdfs(temporary, _pdf_documents(session, batch))
+        os.replace(temporary, sheet)
     batch.datasheet_path = str(sheet)
     batch.status = M.B_READY
     from .export_status import record
@@ -312,7 +351,11 @@ def _build_ledger(session, batch: M.Batch, out_name="费用报销台账.xlsx"):
     rows, cfg, out_dir, cache = _prepare(batch)
     images = _images(rows, str(cache))
     xlsx = out_dir / out_name
-    _render_ledger(session, batch, rows, images, cfg, str(xlsx), str(cache))
+    with tempfile.TemporaryDirectory(prefix='.ledger-', dir=out_dir) as stage:
+        temporary = Path(stage) / xlsx.name
+        _render_ledger(session, batch, rows, images, cfg, str(temporary), str(cache))
+        embedded = PDF.embed_pdfs(temporary, _pdf_documents(session, batch))
+        os.replace(temporary, xlsx)
 
     invoices = _invoice_list(batch)
     st = MF.settle(rows, invoices)
@@ -320,7 +363,7 @@ def _build_ledger(session, batch: M.Batch, out_name="费用报销台账.xlsx"):
             if cfg[f] in (PH_NAME, PH_COMPANY)]
     text = MF.build_text(rows, st, cfg, out_name, todo_fields=todo,
                          n_docs=len(invoices), n_shots=sum(bool(r.get("shot")) for r in rows),
-                         materials_dir="材料")
+                         materials_dir="材料", embedded_pdfs=embedded)
 
     entries = _archive(session, batch, out_dir)
     if entries:
