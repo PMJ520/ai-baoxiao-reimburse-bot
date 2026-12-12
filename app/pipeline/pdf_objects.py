@@ -11,7 +11,7 @@ import zipfile
 
 from PIL import Image, ImageDraw
 
-from .ole_package import pack_pdf
+from .ole_package import pack_pdf, unpack_pdf
 
 S = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
 R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
@@ -326,3 +326,46 @@ def embed_pdfs(path, documents):
     finally:
         Path(temporary).unlink(missing_ok=True)
     return result
+
+
+def repair_workbook(source, output):
+    """另存修复本程序旧版 PDF 对象，其他 ZIP 部件原样保留，不修改原表。"""
+    source, output = Path(source), Path(output)
+    if source.resolve() == output.resolve():
+        raise ValueError('修复必须另存新文件，不能覆盖原表')
+    repaired = 0
+    # 使用独占创建，避免覆盖之前的文件；任何异常都清理未完成输出。
+    with zipfile.ZipFile(source) as archive:
+        comment = archive.comment
+        if len(archive.namelist()) != len(set(archive.namelist())):
+            raise ValueError('工作簿包含重复 ZIP 部件，不能自动修复')
+        entries = []
+        for entry in archive.infolist():
+            data = archive.read(entry)
+            if (entry.filename.startswith('xl/embeddings/expensePdfOle')
+                    and entry.filename.endswith('.bin')):
+                try:
+                    unpack_pdf(data)
+                except ValueError:
+                    name, original = unpack_pdf(data, allow_legacy=True)
+                    data = pack_pdf(original, name)
+                    repaired += 1
+            entries.append((entry, data))
+    if not repaired:
+        raise ValueError('未发现本程序旧版格式的 PDF 对象，无需修复')
+    created = False
+    try:
+        with output.open('xb') as destination:
+            created = True
+            with zipfile.ZipFile(destination, 'w', zipfile.ZIP_DEFLATED) as archive:
+                archive.comment = comment
+                for entry, data in entries:
+                    archive.writestr(entry, data)
+        with zipfile.ZipFile(output) as check:
+            if check.testzip():
+                raise ValueError('修复后的工作簿校验失败')
+    except Exception:
+        if created:
+            output.unlink(missing_ok=True)
+        raise
+    return repaired

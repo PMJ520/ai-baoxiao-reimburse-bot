@@ -91,22 +91,45 @@ def _compound(streams):
     return header + b''.join(sectors)
 
 
-def extract_pdf(blob):
-    """独立 CFB 读取器解析原件，用于生成后的字节级校验。"""
+def unpack_pdf(blob, *, allow_legacy=False):
+    """读取 Package 原件。旧版错误格式仅允许修复工具显式读取。"""
     with olefile.OleFileIO(BytesIO(blob), raise_defects=olefile.DEFECT_INCORRECT) as storage:
         data = storage.openstream('\1Ole10Native').read()
     if len(data) < 6 or struct.unpack_from('<I', data)[0] != len(data) - 4:
         raise ValueError('PDF 对象的原件数据长度错误')
+    if struct.unpack_from('<H', data, 4)[0] != 2:
+        raise ValueError('不是受支持的 Package 原件格式')
     pos = 6
-    for _ in range(2):
-        pos = data.index(b'\0', pos) + 1
+    label_end = data.index(b'\0', pos)
+    filename = data[pos:label_end].decode('ascii')
+    pos = data.index(b'\0', label_end + 1) + 1
+    if pos + 8 > len(data):
+        raise ValueError('PDF 对象的路径元数据不完整')
+    flags, kind, command_length = struct.unpack_from('<HHI', data, pos)
     pos += 8
-    pos = data.index(b'\0', pos) + 1
+    if command_length == 0 and flags == kind == 0 and allow_legacy:
+        # 1d3023a 中遗漏长度的错误格式，Mac WPS 能容错读取，Windows 无法激活。
+        pos = data.index(b'\0', pos) + 1
+    else:
+        if command_length < 1 or command_length > len(data) - pos or data[pos + command_length - 1] != 0:
+            raise ValueError('PDF 对象的路径长度无效，Windows 无法读取')
+        pos += command_length
+    if pos + 4 > len(data):
+        raise ValueError('PDF 对象缺少原件长度')
     size = struct.unpack_from('<I', data, pos)[0]
-    payload = data[pos + 4:]
-    if len(payload) != size:
+    pos += 4
+    payload = data[pos:pos + size]
+    trailer = data[pos + size:]
+    if len(payload) != size or trailer not in (b'', b'\0\0'):
         raise ValueError('PDF 对象的原件不完整')
-    return payload
+    if b'%PDF-' not in payload[:1024]:
+        raise ValueError('PDF 对象不是有效的 PDF 原件')
+    return filename, payload
+
+
+def extract_pdf(blob):
+    """严格按 Package 的长度字段提取，不能依赖 PDF 文件头扫描容错。"""
+    return unpack_pdf(blob)[1]
 
 
 def pack_pdf(payload, filename):
@@ -116,7 +139,10 @@ def pack_pdf(payload, filename):
         raise ValueError('OLE 内部文件名必须是安全的 ASCII PDF 文件名')
     name = filename.encode('ascii') + b'\0'
     path = b'C:\\Embedded\\' + name
-    native = struct.pack('<H', 2) + name + path + _u32(0, 0) + path + _u32(len(payload)) + payload
+    # 路径前是两个 WORD 标记和一个 DWORD 字节长度（含末尾 NUL）。
+    # 不能用八个零占位：Windows 会把路径的前四字节误认为原件长度。
+    native = (struct.pack('<H', 2) + name + path + struct.pack('<HHI', 0, 3, len(path))
+              + path + _u32(len(payload)) + payload + b'\0\0')
     comp = (bytes.fromhex('0100feff030a0000ffffffff') + PACKAGE_CLSID + _lp('Package')
             + _u32(0) + _lp('Package') + _u32(0x71B239F4, 0, 0, 0))
     result = _compound([('\1Ole', _u32(0x02000001, 0, 0, 0, 0)),

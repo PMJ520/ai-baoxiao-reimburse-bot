@@ -4,6 +4,8 @@ from io import BytesIO
 from pathlib import Path
 import posixpath
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -17,7 +19,7 @@ from openpyxl.drawing.image import Image as XLImage
 from PIL import Image
 
 from app.pipeline import pdf_objects as PDF
-from app.pipeline.ole_package import extract_pdf, pack_pdf
+from app.pipeline.ole_package import extract_pdf, pack_pdf, unpack_pdf, _compound, _u32
 from app.pipeline.ledger import inject_cellimages
 from pdf_fixture import pdf_bytes
 
@@ -65,7 +67,7 @@ class PdfObjectsTests(unittest.TestCase):
                     native = ole.openstream('\1Ole10Native').read()
                     self.assertEqual(struct.unpack_from('<I', native)[0], len(native) - 4)
                     self.assertIn(b'document-7.pdf\0', native)
-                    self.assertTrue(native.endswith(raw))
+                    self.assertTrue(native.endswith(raw + b'\0\0'))
                 self.assertEqual(extract_pdf(blob), raw)
 
     def test_bad_pdf_header_or_internal_filename_is_rejected(self):
@@ -74,6 +76,88 @@ class PdfObjectsTests(unittest.TestCase):
         for name in ('../original.pdf', '原件.pdf', 'file.txt', 'C:\\original.pdf'):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 pack_pdf(self.raw, name)
+
+    def test_native_stream_matches_independent_apache_poi_reference(self):
+        reference=bytes.fromhex((Path(__file__).parent/'fixtures'/'poi-5.4.1-native.hex').read_text())
+        blob=pack_pdf(pdf_bytes(pages=2),'document-7.pdf')
+        with olefile.OleFileIO(BytesIO(blob)) as ole:
+            self.assertEqual(ole.openstream('\1Ole10Native').read(),reference)
+
+    def old_package(self, raw=None):
+        raw=raw if raw is not None else self.raw
+        # 固定重现已发布的错误布局，不依赖修正后的写入器。
+        path=b'C:\\Embedded\\document-7.pdf\0'
+        body=struct.pack('<H',2)+b'document-7.pdf\0'+path+bytes(8)+path+_u32(len(raw))+raw
+        return _compound([('\1Ole',_u32(0x02000001,0,0,0,0)),
+                          ('\1CompObj',b'legacy'),('\1Ole10Native',_u32(len(body))+body)])
+
+    def legacy_workbook(self):
+        self.workbook(screenshot=True)
+        result=PDF.embed_pdfs(self.xlsx,[self.document()])
+        with zipfile.ZipFile(self.xlsx) as archive:
+            self.parts={key:archive.read(key) for key in archive.namelist()}
+        self.parts[result[0]['part']]=self.old_package()
+        with zipfile.ZipFile(self.xlsx,'w',zipfile.ZIP_DEFLATED) as archive:
+            for key,data in self.parts.items():archive.writestr(key,data)
+        return result[0]['part']
+
+    def test_legacy_missing_command_length_is_rejected_by_default(self):
+        old=self.old_package()
+        with self.assertRaisesRegex(ValueError,'路径长度'):
+            extract_pdf(old)
+        self.assertEqual(unpack_pdf(old,allow_legacy=True),('document-7.pdf',self.raw))
+
+    def test_repair_old_workbook_preserves_original_other_parts_and_pdf_bytes(self):
+        part=self.legacy_workbook()
+        before=self.xlsx.read_bytes()
+        output=self.root/'repaired.xlsx'
+        self.assertEqual(PDF.repair_workbook(self.xlsx,output),1)
+        self.assertEqual(self.xlsx.read_bytes(),before)
+        with zipfile.ZipFile(output) as archive:
+            self.assertEqual(set(archive.namelist()),set(self.parts))
+            for key,data in self.parts.items():
+                if key!=part:self.assertEqual(archive.read(key),data,key)
+            self.assertEqual(extract_pdf(archive.read(part)),self.raw)
+            self.assert_all_relationships_exist(archive)
+
+    def test_repair_cannot_overwrite_input_or_existing_output(self):
+        self.legacy_workbook()
+        before=self.xlsx.read_bytes()
+        with self.assertRaisesRegex(ValueError,'另存'):
+            PDF.repair_workbook(self.xlsx,self.xlsx)
+        existing=self.root/'keep.xlsx';existing.write_bytes(b'keep')
+        with self.assertRaises(FileExistsError):PDF.repair_workbook(self.xlsx,existing)
+        self.assertEqual(existing.read_bytes(),b'keep')
+        self.assertEqual(self.xlsx.read_bytes(),before)
+
+    def test_repair_does_not_change_current_format_or_create_unnecessary_output(self):
+        self.workbook();PDF.embed_pdfs(self.xlsx,[self.document()])
+        output=self.root/'unneeded.xlsx'
+        with self.assertRaisesRegex(ValueError,'无需修复'):
+            PDF.repair_workbook(self.xlsx,output)
+        self.assertFalse(output.exists())
+
+    def test_bad_legacy_payload_is_not_recovered_as_a_valid_pdf(self):
+        with self.assertRaisesRegex(ValueError,'PDF 原件'):
+            unpack_pdf(self.old_package(b'not PDF'),allow_legacy=True)
+
+    def test_repair_write_failure_removes_incomplete_output(self):
+        self.legacy_workbook()
+        before=self.xlsx.read_bytes()
+        output=self.root/'failed.xlsx'
+        with patch.object(zipfile.ZipFile,'writestr',side_effect=OSError('disk full')):
+            with self.assertRaisesRegex(OSError,'disk full'):
+                PDF.repair_workbook(self.xlsx,output)
+        self.assertEqual(self.xlsx.read_bytes(),before)
+        self.assertFalse(output.exists())
+
+    def test_repair_cli_creates_separate_windows_copy(self):
+        self.legacy_workbook()
+        command=Path(__file__).resolve().parent.parent/'scripts'/'repair_pdf_objects.py'
+        result=subprocess.run([sys.executable,str(command),str(self.xlsx)],capture_output=True,text=True,timeout=15)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertIn('已修复 1 个 PDF 对象',result.stdout)
+        self.assertTrue(self.xlsx.with_name('book.windows.xlsx').is_file())
 
     def test_saved_workbook_has_linked_object_shapes_and_complete_original(self):
         self.workbook()
