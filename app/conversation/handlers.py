@@ -7,6 +7,7 @@
 import logging
 import os
 import re
+from types import SimpleNamespace
 from datetime import datetime
 
 from ..db.base import SessionLocal
@@ -66,6 +67,13 @@ UNHANDLED = object()   # 没能处理：表情打叉，不是打勾
 IGNORED = object()     # 与我无关（表情包、系统消息）：不做任何表情回应
 
 
+class _FileResult(int):
+    def __new__(cls, count, complete=True):
+        value = super().__new__(cls, count)
+        value.complete = complete
+        return value
+
+
 def handle(channel, msg):
     """处理一条消息。文件走入库，文本走指令。
 
@@ -87,18 +95,23 @@ def handle(channel, msg):
 
         # 飞书没有让机器人标记已读的接口，用表情回应代替回执。
         # 文件要下载加识别、耗时数秒，先打"处理中"再换结果；
-        # 文本处理很快，直接给结果，免得表情闪一下。
+        # 文字需调用意图模型，也先反馈处理中，避免用户以为没有响应。
         if not msg.has_files:
+            working = (_react(channel, msg.message_id, EMOJI_WORKING)
+                       if (msg.text or '').strip() and (msg.raw or {}).get('message_type') not in UNSUPPORTED else None)
             try:
                 r = _on_text(channel, session, conv, msg)
             except Exception:
-                _react(channel, msg.message_id, EMOJI_FAIL)
+                _swap(channel, msg.message_id, working, EMOJI_FAIL)
                 raise
             # 明确回绝过的消息不该打勾，否则看起来像已经办好了；
             # 与我无关的消息则连表情都不该有，免得像在抢话
             if r is not IGNORED:
-                _react(channel, msg.message_id,
-                       EMOJI_FAIL if r is UNHANDLED else EMOJI_OK)
+                _swap(channel, msg.message_id, working,
+                      EMOJI_FAIL if r is UNHANDLED else EMOJI_OK)
+            elif working:
+                fn = getattr(channel,'unreact',None)
+                if callable(fn):fn(msg.message_id,working)
             return
 
         working = _react(channel, msg.message_id, EMOJI_WORKING)
@@ -107,7 +120,7 @@ def handle(channel, msg):
         except Exception:
             _swap(channel, msg.message_id, working, EMOJI_FAIL)
             raise
-        _swap(channel, msg.message_id, working, EMOJI_OK if n else EMOJI_FAIL)
+        _swap(channel, msg.message_id, working, EMOJI_OK if n and getattr(n, 'complete', True) else EMOJI_FAIL)
         return n
 
 
@@ -142,12 +155,14 @@ def _seen(session, platform, message_id):
 
 # ---------- 文件 ----------
 def _on_files(channel, session, conv, msg):
-    lines, added, invoice_ids = [], 0, []
+    lines, added, invoice_ids, attached_ids = [], 0, [], []
+    failed = False
     for att in msg.attachments:
         try:
             data = att.fetch() if att.fetch else None
             if not data:
                 lines.append(f"· {att.filename} 下载失败")
+                failed = True
                 continue
             doc, created = ingest.ingest_bytes(
                 session, data, att.filename, source=f"im_{channel.name}",
@@ -155,25 +170,33 @@ def _on_files(channel, session, conv, msg):
         except Exception as e:
             log.exception("入库失败 %s", att.filename)
             lines.append(f"· {att.filename} 处理失败：{e}")
+            failed = True
             continue
         added += 1
+        attached_ids.append(doc.id)
         if doc.kind == M.KIND_INVOICE:invoice_ids.append(doc.id)
         lines.append(_describe(doc, created))
     if lines:
         head = f"收到 {added} 个文件：" if added else "收到，但没能处理："
         channel.send_text(msg.chat_id, head + "\n" + "\n".join(lines))
     if added:
-        conv.context = {**(conv.context or {}), 'last_invoice_ids': sorted(set(invoice_ids))}
+        conv.context = {**(conv.context or {}), 'last_attachment_ids': sorted(set(attached_ids)),
+                        'last_invoice_ids': sorted(set(invoice_ids))}
         session.commit()
-    if added and _substitute_command(channel, session, conv, msg):
-        return added
     if added and conv.batch_id:
         batch = session.get(M.Batch, conv.batch_id)
         if batch and batch.status in M.B_EDITABLE:
             B.refresh_review(session, batch)
             S.transition(session, conv, S.CONFIRMING, awaiting="review")
-            channel.send_text(msg.chat_id, "当前批次已按新材料更新，之前的明细与决定已保留。回复「核对」查看候选，或回「确认」继续。")
-    return added
+            if not (msg.text or '').strip():
+                channel.send_text(msg.chat_id, "当前批次已按新材料更新，之前的明细与决定已保留。回复「核对」查看候选，或回「确认」继续。")
+    intent_ok = True
+    if (msg.text or '').strip():
+        intent_ok = _on_text(channel, session, conv, msg, attached_ids=attached_ids,
+                             attachment_failed=failed) is not UNHANDLED
+    else:
+        _remember_dialogue(session, conv, '上传附件', attached_ids, lines)
+    return _FileResult(added, complete=not failed and intent_ok)
 
 
 def _describe(doc, created):
@@ -247,12 +270,153 @@ def _nudge_to_p2p(channel, session, conv, msg):
     return True
 
 
-def _on_text(channel, session, conv, msg):
+class _DialogueChannel:
+    """记录实际成功发送的回执，不让模型自称已完成的文字充当执行证据。"""
+    def __init__(self, channel):
+        self.channel, self.sent = channel, []
+
+    def __getattr__(self, key):
+        return getattr(self.channel, key)
+
+    def send_text(self, chat_id, text):
+        result = self.channel.send_text(chat_id, text)
+        if result is not False:self.sent.append(str(text))
+        return result
+
+    def send_post(self, chat_id, title, lines):
+        lines = list(lines)
+        result = self.channel.send_post(chat_id, title, lines)
+        if result is not False:self.sent.append(str(title) + '\n' + '\n'.join(map(str, lines)))
+        return result
+
+    def send_file(self, chat_id, path, filename=None):
+        result = self.channel.send_file(chat_id, path, filename)
+        if result is not False:self.sent.append('已发送文件：' + str(filename or os.path.basename(path)))
+        return result
+
+
+def _remember_dialogue(session, conv, text, attached_ids, outputs):
+    context = dict(conv.context or {})
+    history = list(context.get('dialogue') or [])
+    history.append({'role': 'user', 'text': text, 'attachment_ids': list(attached_ids)})
+    if outputs:
+        history.append({'role': 'assistant', 'text': '\n'.join(outputs)[:8000]})
+    while len(history) > 40 or (len(history) > 2 and sum(len(row['text']) for row in history) > 24000):
+        history.pop(0)
+    context['dialogue'] = history
+    conv.context = context
+    session.commit()
+
+
+def _message(msg, text=None):
+    values = dict(vars(msg))
+    values.update(text=msg.text if text is None else text, is_p2p=getattr(msg, 'is_p2p', True),
+                  has_files=getattr(msg, 'has_files', bool(getattr(msg, 'attachments', []))),
+                  raw=getattr(msg, 'raw', None) or {})
+    return SimpleNamespace(**values)
+
+
+def _on_text(channel, session, conv, msg, *, attached_ids=(), attachment_failed=False):
+    """纯文字与附件附言共用入口；只有无有效文字的附件消息跳过此入口。"""
+    from . import intent as I
+    msg = _message(msg)
+    if (msg.raw.get('message_type') in UNSUPPORTED or
+            (not (msg.text or '').strip() and msg.raw.get('message_type') not in (None,'text','post'))):
+        return _legacy_text(channel, session, conv, msg)
+    if not (msg.text or '').strip():
+        return IGNORED
+    recorded = _DialogueChannel(channel)
+    _nudge_to_p2p(recorded, session, conv, msg)
+    msg._intent_nudged = True
+    plan = None
+    route = 'model'
+    try:
+        facts = I.snapshot(session, conv, attached_ids, attachment_failed)
+        expected = I.fingerprint(facts)
+        dialogue = list((conv.context or {}).get('dialogue') or [])
+        session.commit()  # 网络请求期间不占用数据库核对事务。
+        try:
+            plan = I.understand(msg.text, facts, dialogue)
+        except Exception:
+            route = 'fallback'
+            log.warning('统一文字意图理解失败，尝试明确指令降级', exc_info=True)
+            # 降级只接受原有明确指令，普通自然语言不会再次调用模型或猜测执行。
+            from ..services.batch_lifecycle import LOCK
+            with LOCK:
+                session.expire_all()
+                current = I.snapshot(session, conv, attached_ids, attachment_failed)
+                if I.fingerprint(current) != expected:
+                    raise ValueError('材料或批次在理解期间发生变化，本次操作未执行，请核对最新状态后重试。')
+                return _intent_fallback(recorded, session, conv, msg, attachment_failed)
+        return _execute_intents(recorded, session, conv, msg, plan, facts, expected)
+    except ValueError as exc:
+        session.rollback()
+        recorded.send_text(msg.chat_id, f'本步未完成，后续操作未执行。{exc}')
+        if plan and any(isinstance(action, I.Identity) for action in plan.actions) and conv.batch_id:
+            batch = session.get(M.Batch, conv.batch_id)
+            if batch and batch.status in M.B_EDITABLE:_send_order_cards(recorded, session, conv, msg, batch)
+        return UNHANDLED
+    except Exception:
+        session.rollback()
+        log.exception('执行文字意图失败')
+        recorded.send_text(msg.chat_id, '本步执行失败，修改未保存，后续操作未执行；此前已完成步骤和收到的文件保留。请重试未完成操作。')
+        return UNHANDLED
+    finally:
+        context = dict(conv.context or {})
+        context['last_intent'] = {'message_id': msg.message_id, 'route': route,
+                                  'actions': [action.action for action in plan.actions] if plan else []}
+        conv.context = context
+        _remember_dialogue(session, conv, msg.text, attached_ids, recorded.sent)
+
+
+def _intent_fallback(channel, session, conv, msg, attachment_failed=False):
+    if attachment_failed:
+        channel.send_text(msg.chat_id, '附件未全部收到，附言操作未执行。已收到文件保留，请补传失败文件。')
+        return UNHANDLED
+    # 保留明确命令的离线可用性，但仍然先尝试统一意图理解。
+    if _substitute_command(channel, session, conv, msg, strict=True):return
+    if _order_review_command(channel, session, conv, msg, strict=True):return
+    if _review_command(channel, session, conv, msg, strict=True):return
+    if _answer_batch_question(channel, session, conv, msg):return
+    text = (msg.text or '').strip()
+    known = S.command_for(text, conv.state)
+    if known:
+        simple = {
+            S.CMD_CONFIRM: r'(确认|对的?|没问题|可以|好的?|ok)',
+            S.CMD_CANCEL: r'(?:(?:取消|作废)(?:当前|这次|本次)?的?(?:草稿|批次|整理|报销)?|算了|重来)[。！!]?',
+            S.CMD_STATUS: r'(?:当前|现在)?(?:进度|状态|到哪了)[？?。！!]?',
+            S.CMD_HELP: r'(帮助|怎么用|help)[？?。！!]?',
+            S.CMD_EXPORT: r'(?:请)?(?:出台账|出台帐|出账|出表|生成台账|导出|给我表)[。！!]?',
+            S.CMD_ORGANIZE: r'(?:请)?(?:整理|报销|做台账)[\d年月日号\s\-/.至到~～—–]*(?:的)?(?:报销|费用|材料|台账)?[。！!]?',
+        }
+        if not re.fullmatch(simple[known['cmd']], text, re.I):known = None
+    awaiting = (conv.context or {}).get('awaiting')
+    special = (re.fullmatch(r'(?:请)?(?:重发|发送|发一下|查看)(?:订单)?(?:冲突|复核)(?:原件|文件)[。！!]?'
+                           r'|(?:请)?把(?:订单)?(?:冲突|复核)(?:原件|文件)(?:发给我|发我|发一下)[。！!]?', text)
+               or (awaiting in ('period', 'switch_batch', 'people')))
+    from ..services.enrich import CATEGORIES
+    category = re.fullmatch(r'(?:全部|所有|这些|当前|全)?(?:费用|条目)?(?:全都|都)?(?:是|算|归为|改为|改成|标为)\s*('
+                            + '|'.join(map(re.escape, CATEGORIES)) + r')[。！!]*', text)
+    if category and conv.batch_id:
+        return _amend(channel, session, conv, msg)
+    if known or special:
+        return _legacy_text(channel, session, conv, msg)
+    channel.send_text(msg.chat_id, '意图理解暂时不可用，本句操作未执行。文件和当前进度已保留，请稍后重试；也可使用「核对」「确认」「取消」等明确指令。')
+    return UNHANDLED
+
+
+def _execute_intents(channel, session, conv, msg, plan, facts, expected):
+    from .intent_execution import execute
+    return execute(channel, session, conv, msg, plan, facts, expected)
+
+
+def _legacy_text(channel, session, conv, msg):
     # 状态优先于关键词：流程中只有少数指令能打断，否则用户一句
     # "只整理3、6两笔"里的"整理"二字就会把当前批次冲掉
     # 群里发不了文件的平台，顺带把人引到单聊。只补提示、不拦截——
     # 群里该能用的指令仍旧照常执行
-    _nudge_to_p2p(channel, session, conv, msg)
+    if not getattr(msg, '_intent_nudged', False):
+        _nudge_to_p2p(channel, session, conv, msg)
     if _substitute_command(channel, session, conv, msg):
         return
     if _order_review_command(channel, session, conv, msg):
@@ -376,7 +540,7 @@ def _review_notice(channel, session, conv, msg, batch):
         "有歧义时可用「配对 支付序号 行程序号」关联双方；后台批次详情也可操作。")
 
 
-def _review_command(channel, session, conv, msg):
+def _review_command(channel, session, conv, msg, *, strict=False):
     text = (msg.text or "").strip()
     decision = re.fullmatch(r"核对\s*(全部|[\d,，、\s]+)\s*(纳入|排除|暂缓)", text)
     pairing = re.fullmatch(r"配对\s+(\d+)\s*[,，、 ]\s*(\d+)", text)
@@ -386,6 +550,7 @@ def _review_command(channel, session, conv, msg):
         return False
     batch = session.get(M.Batch, conv.batch_id) if conv.batch_id else None
     if not batch:
+        if strict:raise ValueError('当前没有待核对批次，请先整理指定周期。')
         channel.send_text(msg.chat_id, "当前没有待核对批次，请先整理指定周期。")
         return True
     if text == "核对":
@@ -424,6 +589,7 @@ def _review_command(channel, session, conv, msg):
                       {"纳入": "include", "排除": "exclude", "暂缓": "defer"}[decision[2]])
         session.commit()
     except ValueError as exc:
+        if strict:raise
         channel.send_text(msg.chat_id, str(exc))
         return True
     channel.send_text(msg.chat_id, "核对决定已保存。")
@@ -583,7 +749,7 @@ def _send_order_cards(channel, session, conv, msg, batch):
             channel.send_text(msg.chat_id, '部分复核消息发送失败，请回复「进度」重试查看。')
 
 
-def _order_review_command(channel, session, conv, msg):
+def _order_review_command(channel, session, conv, msg, *, strict=False):
     text = (msg.text or '').translate(str.maketrans('', '', '「」『』“”‘’"')).strip()
     match = re.fullmatch(r'(?:(?:确认|复核)\s*)?(?:(?:候选|第)\s*(?P<seq>\d+)\s*笔?'
                          r'|(?:副文件|副件|文件)\s*#?\s*(?P<doc>\d+)|(?P<all>全部|所有))?\s*'
@@ -592,6 +758,7 @@ def _order_review_command(channel, session, conv, msg):
         return False
     batch = session.get(M.Batch, conv.batch_id) if conv.batch_id else None
     if not batch:
+        if strict:raise ValueError('当前没有进行中的批次，请先整理指定周期。')
         channel.send_text(msg.chat_id, '当前没有进行中的批次，请先整理指定周期。')
         return True
     action = 'same' if match['action'].startswith('同一') else 'distinct'
@@ -607,11 +774,15 @@ def _order_review_command(channel, session, conv, msg):
         session.commit()
     except ValueError as exc:
         session.rollback()
+        if strict:
+            if batch.status in M.B_EDITABLE:_send_order_cards(channel, session, conv, msg, batch)
+            raise
         channel.send_text(msg.chat_id, str(exc))
         if batch.status in M.B_EDITABLE:_send_order_cards(channel, session, conv, msg, batch)
         return True
     except Exception:
         session.rollback()
+        if strict:raise
         log.exception('聊天订单复核失败')
         channel.send_text(msg.chat_id, '本次订单复核未保存，请重试。')
         return True
@@ -636,7 +807,7 @@ def _order_review_command(channel, session, conv, msg):
     return True
 
 
-def _substitute_command(channel, session, conv, msg):
+def _substitute_command(channel, session, conv, msg, *, strict=False):
     text = (msg.text or '').strip()
     explicit = re.fullmatch(r'(?:将|把)?(?:发票|文件)\s*#?\s*(\d+)\s*(?:作为|作|用作|设为|当作)(?:本批)?替票[。！!]*', text)
     recent = re.fullmatch(r'(?:这(?:一)?(?:份|张)|这(?:些|几张)|刚(?:才)?(?:发|上传)的|上一(?:份|张))(?:发票|文件)?\s*(?:作为|作|用作|设为|当作)\s*替票[。！!]*', text)
@@ -645,6 +816,7 @@ def _substitute_command(channel, session, conv, msg):
         return False
     batch = session.get(M.Batch, conv.batch_id) if conv.batch_id else None
     if not batch:
+        if strict:raise ValueError('请先指定消费周期整理，再指定作为替票的发票；已收到的文件保留。')
         channel.send_text(msg.chat_id, '已收到材料。请先指定消费周期整理，再回复「发票 文件ID 作为替票」，以免用到错误批次。')
         return True
     from ..services import substitute as SUB, material_check as MC
@@ -667,6 +839,7 @@ def _substitute_command(channel, session, conv, msg):
         return True
     ids = [int(explicit[1])] if explicit else (conv.context or {}).get('last_invoice_ids') or []
     if not ids or (not explicit and len(ids) > 1 and text.startswith(('这一', '这份', '这张', '上一'))):
+        if strict:raise ValueError('无法确定作为替票的发票，请说明文件编号；已收到的文件保留。')
         channel.send_text(msg.chat_id, '无法确定你指的是哪张发票，请回复「发票 文件ID 作为替票」，或重新附上该发票并说明「这一份作为替票」。')
         return True
     try:
@@ -674,10 +847,12 @@ def _substitute_command(channel, session, conv, msg):
         session.commit()
     except ValueError as exc:
         session.rollback()
+        if strict:raise
         channel.send_text(msg.chat_id, str(exc))
         return True
     except Exception:
         session.rollback()
+        if strict:raise
         log.exception('指定替票失败')
         channel.send_text(msg.chat_id, '本次替票指定未保存，请重试。文件仍保留。')
         return True

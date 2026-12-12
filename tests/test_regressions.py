@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 from pdf_fixture import pdf_bytes
 
 # 导入配置前固定隔离目录，避免接触开发者的真实数据库。
@@ -1458,6 +1458,456 @@ class RegressionTests(unittest.TestCase):
         return SimpleNamespace(text=text,chat_id=chat_id,user_id='alice',message_id=message_id,
                                has_files=False,is_p2p=True,raw={})
 
+    def intent_client(self, *actions):
+        return SimpleNamespace(complete=Mock(return_value=json.dumps({'actions':list(actions)})))
+
+    def test_intent_pure_attachments_do_not_call_intent_or_enrichment_models(self):
+        payment=self.document(10);invoice=self.document(10,kind=M.KIND_INVOICE)
+        conv=S.get_or_create(self.s,'feishu','void-chat','alice');channel=Channel()
+        msg=self.chat_message('  ');msg.has_files=True
+        msg.attachments=[SimpleNamespace(filename=d.filename,fetch=lambda:b'fixture') for d in [payment,invoice]]
+        with patch('app.services.llm.get_client',side_effect=AssertionError('pure attachments must not call model')) as model:
+            with patch.object(ingest,'ingest_bytes',side_effect=[(payment,False),(invoice,False)]):
+                self.assertEqual(H._on_files(channel,self.s,conv,msg),2)
+        model.assert_not_called()
+        self.assertEqual(conv.context['last_attachment_ids'],[payment.id,invoice.id])
+        self.assertEqual(conv.context['dialogue'][-2]['attachment_ids'],[payment.id,invoice.id])
+
+    def test_intent_pure_attachment_refresh_keeps_decisions_without_model(self):
+        self.document(10);b=self.ready(self.batch());conv=self.conversation(b)
+        document=self.document(20,self.now+timedelta(hours=1))
+        msg=self.chat_message('');msg.has_files=True
+        msg.attachments=[SimpleNamespace(filename=document.filename,fetch=lambda:b'fixture')]
+        with patch('app.services.llm.get_client',side_effect=AssertionError('no intent')) as model:
+            with patch.object(ingest,'ingest_bytes',return_value=(document,True)):
+                H._on_files(Channel(),self.s,conv,msg)
+        model.assert_not_called()
+        self.assertEqual(len(b.items),2)
+        self.assertEqual(b.items[0].evidence.decision,'include')
+        self.assertEqual(b.items[1].evidence.decision,'pending')
+
+    def test_intent_pdf_caption_uses_same_message_file_and_then_checks_gap(self):
+        from app.services import substitute as SUB
+        b,_,invoice=self.substitute_fixture();conv=self.conversation(b);channel=Channel()
+        previous=self.document(999,kind=M.KIND_INVOICE)
+        conv.context={**conv.context,'last_attachment_ids':[previous.id]};self.s.commit()
+        msg=self.chat_message('拿这份票补上这批缺的，顺便看看还差多少钱');msg.has_files=True
+        msg.attachments=[SimpleNamespace(filename=invoice.filename,fetch=lambda:b'fixture')]
+        client=self.intent_client({'action':'substitute','reference':'attached'},
+                                  {'action':'inspect','topic':'materials'})
+        with patch('app.services.llm.get_client',return_value=client):
+            with patch.object(ingest,'ingest_bytes',return_value=(invoice,True)):
+                H._on_files(channel,self.s,conv,msg)
+        client.complete.assert_called_once()
+        payload=json.loads(client.complete.call_args.args[1])
+        self.assertEqual(payload['facts']['attached_ids'],[invoice.id])
+        self.assertEqual(SUB.invoice_ids(self.s,b),[invoice.id])
+        self.assertIn('本批使用 359.00 元，剩余 19.63 元',str(channel.messages))
+        self.assertIn('发票覆盖不足 0 笔',str(channel.messages))
+
+    def test_intent_pure_text_query_uses_real_facts_and_keeps_workflow(self):
+        b,_,_=self.substitute_fixture();conv=self.conversation(b);channel=Channel()
+        before=[(float(it.amount),float(it.invoice_amount),it.detail,it.category) for it in b.items]
+        client=self.intent_client({'action':'inspect','topic':'materials'})
+        with patch('app.services.llm.get_client',return_value=client):
+            H._on_text(channel,self.s,conv,self.chat_message('我传的票够不够抵这批费用？'))
+        client.complete.assert_called_once()
+        self.assertIn('359.00',str(channel.messages))
+        self.assertEqual(before,[(float(it.amount),float(it.invoice_amount),it.detail,it.category) for it in b.items])
+        self.assertEqual(conv.context['awaiting'],'review')
+
+    def test_intent_natural_bulk_category_works_during_review_without_legacy_amend(self):
+        self.document(10);self.trips(1);b=self.ready(self.batch());conv=self.conversation(b);channel=Channel()
+        client=self.intent_client({'action':'update','all_items':True,'category':'交通费','from_sources':True})
+        with patch('app.services.llm.get_client',return_value=client), patch.object(H,'_amend',side_effect=AssertionError('no second intent parser')):
+            H._on_text(channel,self.s,conv,self.chat_message('统一归交通这一类吧，说明照行程上的写就行'))
+        client.complete.assert_called_once()
+        self.assertEqual(b.items[0].detail,'A0 → B0')
+        self.assertEqual(b.items[0].category,'交通费')
+        self.assertIn('已更新 1 笔',str(channel.messages))
+
+    def test_intent_natural_review_decision_is_applied_to_explicit_candidates(self):
+        self.document(10);self.document(20,self.now+timedelta(hours=1))
+        b=self.batch();conv=self.conversation(b)
+        client=self.intent_client({'action':'review_decision','seqs':[1,2],'decision':'include'})
+        with patch('app.services.llm.get_client',return_value=client):
+            H._on_text(Channel(),self.s,conv,self.chat_message('这两笔都报进去，别落下了'))
+        self.assertEqual([it.evidence.decision for it in b.items],['include','include'])
+        client.complete.assert_called_once()
+
+    def test_intent_recent_file_reference_survives_separate_message(self):
+        from app.services import substitute as SUB
+        b,_,invoice=self.substitute_fixture();conv=self.conversation(b);channel=Channel()
+        msg=self.chat_message('');msg.has_files=True
+        msg.attachments=[SimpleNamespace(filename=invoice.filename,fetch=lambda:b'fixture')]
+        with patch.object(ingest,'ingest_bytes',return_value=(invoice,True)):
+            H._on_files(channel,self.s,conv,msg)
+        client=self.intent_client({'action':'substitute','reference':'recent'})
+        with patch('app.services.llm.get_client',return_value=client):
+            H._on_text(channel,self.s,conv,self.chat_message('刚传给你的那份就拿来补缺口吧'))
+        self.assertEqual(SUB.invoice_ids(self.s,b),[invoice.id])
+        payload=json.loads(client.complete.call_args.args[1])
+        self.assertEqual(payload['facts']['recent_ids'],[invoice.id])
+        self.assertTrue(any(row.get('attachment_ids')==[invoice.id] for row in payload['dialogue']))
+
+    def test_intent_singular_reference_does_not_pick_one_of_multiple_invoices(self):
+        from app.services import substitute as SUB
+        self.document(100);b=self.ready(self.batch());conv=self.conversation(b);channel=Channel()
+        docs=[self.document(50,kind=M.KIND_INVOICE) for _ in range(2)]
+        msg=self.chat_message('这一份补上');msg.has_files=True
+        msg.attachments=[SimpleNamespace(filename=doc.filename,fetch=lambda:b'fixture') for doc in docs]
+        client=self.intent_client({'action':'substitute','reference':'attached'})
+        with patch('app.services.llm.get_client',return_value=client), patch.object(ingest,'ingest_bytes',side_effect=[(d,True) for d in docs]):
+            result=H._on_files(channel,self.s,conv,msg)
+        self.assertEqual(result,2);self.assertFalse(result.complete)
+        self.assertEqual(SUB.invoice_ids(self.s,b),[])
+        self.assertIn('多张发票',str(channel.messages))
+
+    def test_intent_partial_upload_failure_preserves_files_but_skips_caption_actions(self):
+        from app.services import substitute as SUB
+        b,_,invoice=self.substitute_fixture();conv=self.conversation(b);channel=Channel()
+        msg=self.chat_message('这两张都用作替票');msg.has_files=True
+        msg.attachments=[SimpleNamespace(filename=invoice.filename,fetch=lambda:b'fixture'),
+                         SimpleNamespace(filename='failed.pdf',fetch=lambda:None)]
+        client=self.intent_client({'action':'substitute','reference':'attached','plural':True})
+        with patch('app.services.llm.get_client',return_value=client),patch.object(ingest,'ingest_bytes',return_value=(invoice,True)):
+            result=H._on_files(channel,self.s,conv,msg)
+        client.complete.assert_called_once()
+        self.assertFalse(result.complete)
+        self.assertEqual(SUB.invoice_ids(self.s,b),[])
+        self.assertTrue((settings.blob_dir/invoice.rel_path).exists())
+        self.assertIn('附件未全部收到',str(channel.messages))
+
+    def test_intent_schema_rejects_amount_changes_and_unknown_actions(self):
+        self.document(10);b=self.ready(self.batch());conv=self.conversation(b);channel=Channel()
+        for action in [{'action':'update','updates':[{'seq':1,'amount':999}]},{'action':'run_sql','sql':'delete'}]:
+            client=self.intent_client(action)
+            with patch('app.services.llm.get_client',return_value=client):
+                result=H._on_text(channel,self.s,conv,self.chat_message('请处理我刚说的要求'))
+            self.assertIs(result,H.UNHANDLED)
+            client.complete.assert_called_once()
+            self.assertEqual(b.items[0].amount,10)
+
+    def test_intent_stale_snapshot_prevents_write_after_model_returns(self):
+        self.document(10);b=self.ready(self.batch());conv=self.conversation(b);channel=Channel()
+        def understand(*args,**kwargs):
+            b.items[0].amount=11;self.s.commit()
+            return json.dumps({'actions':[{'action':'update','all_items':True,'category':'办公费'}]})
+        client=SimpleNamespace(complete=Mock(side_effect=understand))
+        with patch('app.services.llm.get_client',return_value=client):
+            result=H._on_text(channel,self.s,conv,self.chat_message('统一调成办公支出'))
+        self.assertIs(result,H.UNHANDLED)
+        self.assertEqual(b.items[0].category,'交通费')
+        self.assertIn('发生变化',str(channel.messages))
+
+    def test_intent_first_failed_step_prevents_following_export(self):
+        self.document(10);b=self.ready(self.batch());conv=self.conversation(b);channel=Channel()
+        client=self.intent_client({'action':'substitute','reference':'explicit','document_ids':[99999]},
+                                  {'action':'generate','target':'datasheet'})
+        with patch('app.services.llm.get_client',return_value=client),patch.object(H,'_export') as export:
+            H._on_text(channel,self.s,conv,self.chat_message('用那张票补上，然后重新出表'))
+        export.assert_not_called()
+        self.assertFalse(b.datasheet_path)
+        self.assertIn('后续操作未执行',str(channel.messages))
+
+    def test_intent_query_after_datasheet_does_not_accidentally_finalize(self):
+        self.document(10);b=self.ready(self.batch());EX.build_datasheet(self.s,b)
+        conv=self.conversation(b,state=S.SHEET_REVIEW);channel=Channel()
+        client=self.intent_client({'action':'inspect','topic':'materials'})
+        with patch('app.services.llm.get_client',return_value=client),patch.object(H,'_make_ledger') as ledger:
+            H._on_text(channel,self.s,conv,self.chat_message('先别出表，看看还差多少票'))
+        ledger.assert_not_called()
+        self.assertEqual(b.status,M.B_READY)
+        self.assertEqual(conv.state,S.SHEET_REVIEW)
+        self.assertIn('10.00',str(channel.messages))
+
+    def test_intent_caption_failure_keeps_progress_and_does_not_claim_success(self):
+        b,_,invoice=self.substitute_fixture();conv=self.conversation(b);channel=Channel()
+        msg=self.chat_message('你知道这张该怎么处理吧');msg.has_files=True
+        msg.attachments=[SimpleNamespace(filename=invoice.filename,fetch=lambda:b'fixture')]
+        client=SimpleNamespace(complete=Mock(side_effect=RuntimeError('offline')))
+        with patch('app.services.llm.get_client',return_value=client),patch.object(ingest,'ingest_bytes',return_value=(invoice,True)):
+            result=H._on_files(channel,self.s,conv,msg)
+        self.assertFalse(result.complete)
+        client.complete.assert_called_once()
+        self.assertEqual(conv.batch_id,b.id)
+        self.assertIn(invoice.id,conv.context['last_attachment_ids'])
+        self.assertIn('本句操作未执行',str(channel.messages))
+
+    def test_intent_history_retains_caption_queries_and_export_receipts(self):
+        self.document(10);b=self.ready(self.batch());conv=self.conversation(b);channel=Channel()
+        client=self.intent_client({'action':'generate','target':'datasheet'})
+        with patch('app.services.llm.get_client',return_value=client):
+            H._on_text(channel,self.s,conv,self.chat_message('帮我把明细表做出来'))
+        self.assertEqual(conv.state,S.SHEET_REVIEW)
+        self.assertTrue(any('帮我把明细表做出来' in row['text'] for row in conv.context['dialogue']))
+        self.assertTrue(any('已发送文件' in row['text'] for row in conv.context['dialogue']))
+        client=self.intent_client({'action':'inspect','topic':'status'})
+        with patch('app.services.llm.get_client',return_value=client):
+            H._on_text(channel,self.s,conv,self.chat_message('刚才那个任务现在怎样了'))
+        payload=json.loads(client.complete.call_args.args[1])
+        self.assertTrue(any('帮我把明细表做出来' in row['text'] for row in payload['dialogue']))
+
+    def test_intent_natural_cancel_voids_current_draft(self):
+        self.document(10);b=self.ready(self.batch());conv=self.conversation(b)
+        client=self.intent_client({'action':'cancel'})
+        with patch('app.services.llm.get_client',return_value=client):
+            H._on_text(Channel(),self.s,conv,self.chat_message('这批先不要了，留着原件我下次重新弄'))
+        self.assertEqual(b.status,M.B_VOID)
+        self.assertIsNone(conv.batch_id)
+
+    def test_intent_conflict_review_uses_server_targets_and_then_generates(self):
+        first,second=self.order_pair();b=self.ready(self.batch());conv=self.conversation(b);channel=Channel()
+        H._send_order_cards(channel,self.s,conv,self.chat_message('核对'),b)
+        client=self.intent_client({'action':'identity','decision':'same','document_id':second.id},
+                                  {'action':'generate','target':'datasheet'})
+        with patch('app.services.llm.get_client',return_value=client):
+            H._on_text(channel,self.s,conv,self.chat_message('副件就是这笔的另一个截图，合并后继续生成'))
+        self.assertFalse(self.s.get(M.PaymentDuplicate,second.id).conflict)
+        self.assertTrue(b.datasheet_path)
+        self.assertEqual(len(b.items),1)
+        self.assertEqual(b.items[0].amount,first.amount)
+        self.assertIn('只计一次费用',str(channel.messages))
+
+    def test_intent_generic_confirmation_does_not_resolve_order_conflict(self):
+        _,second=self.order_pair();b=self.ready(self.batch());conv=self.conversation(b);channel=Channel()
+        client=self.intent_client({'action':'confirm'})
+        with patch('app.services.llm.get_client',return_value=client):
+            H._on_text(channel,self.s,conv,self.chat_message('嗯继续下一步吧'))
+        self.assertTrue(self.s.get(M.PaymentDuplicate,second.id).conflict)
+        self.assertFalse(b.datasheet_path)
+
+    def test_intent_read_receipt_uses_actual_result_not_model_reply(self):
+        self.document(10);b=self.ready(self.batch());conv=self.conversation(b);channel=Channel()
+        b.items[0].category='办公费';self.s.commit()
+        client=self.intent_client({'action':'update','all_items':True,'category':'办公费'})
+        with patch('app.services.llm.get_client',return_value=client):
+            H._on_text(channel,self.s,conv,self.chat_message('都按办公支出处理'))
+        self.assertIn('无需重复修改',str(channel.messages))
+        self.assertNotIn('已更新 1 笔',str(channel.messages))
+
+    def test_intent_excluded_candidate_is_not_changed_by_model_update(self):
+        self.document(10);b=self.ready(self.batch());RV.decide(self.s,b,[1],'exclude');self.s.commit()
+        conv=self.conversation(b);old=b.items[0].detail;channel=Channel()
+        client=self.intent_client({'action':'update','updates':[{'seq':1,'detail':'错误修改'}]})
+        with patch('app.services.llm.get_client',return_value=client):
+            H._on_text(channel,self.s,conv,self.chat_message('改一下第一笔说明'))
+        self.assertEqual(b.items[0].detail,old)
+        self.assertIn('先核对纳入决定',str(channel.messages))
+
+    def test_intent_organize_natural_period_and_switch_confirmation(self):
+        self.document(10)
+        conv=S.get_or_create(self.s,'feishu','void-chat','alice');channel=Channel()
+        client=self.intent_client({'action':'organize','start':'2026-07-01','end':'2026-07-03'})
+        with patch('app.services.llm.get_client',return_value=client):
+            H._on_text(channel,self.s,conv,self.chat_message('帮我处理七月前三天这些报销'))
+        first=self.s.get(M.Batch,conv.batch_id)
+        self.assertEqual(first.period_end,datetime(2026,7,3,23,59,59,999999))
+        client=self.intent_client({'action':'organize','start':'2026-08-01','end':'2026-08-31'})
+        with patch('app.services.llm.get_client',return_value=client):
+            H._on_text(channel,self.s,conv,self.chat_message('改整理八月那一批吧'))
+        self.assertEqual(conv.batch_id,first.id)
+        self.assertEqual(conv.context['awaiting'],'switch_batch')
+        client=self.intent_client({'action':'continue_current'})
+        with patch('app.services.llm.get_client',return_value=client):
+            H._on_text(channel,self.s,conv,self.chat_message('先算了，继续眼前这批'))
+        self.assertNotEqual(conv.context['awaiting'],'switch_batch')
+        self.assertEqual(conv.batch_id,first.id)
+
+    def test_intent_invalid_period_does_not_create_batch(self):
+        conv=S.get_or_create(self.s,'feishu','void-chat','alice');channel=Channel()
+        client=self.intent_client({'action':'organize','start':'2026-09-31','end':'2026-11-30'})
+        with patch('app.services.llm.get_client',return_value=client):
+            H._on_text(channel,self.s,conv,self.chat_message('把这段时间整理出来'))
+        self.assertIsNone(conv.batch_id)
+        self.assertEqual(list(self.s.scalars(select(M.Batch))),[])
+        self.assertIn('日期无效',str(channel.messages))
+
+    def test_intent_keep_only_also_defers_other_pending_candidates(self):
+        for i in range(3):self.document(10,self.now+timedelta(hours=i))
+        b=self.batch();conv=self.conversation(b)
+        client=self.intent_client({'action':'keep_only','seqs':[1]})
+        with patch('app.services.llm.get_client',return_value=client):
+            H._on_text(Channel(),self.s,conv,self.chat_message('只要第一笔，其他先不要'))
+        self.assertEqual([it.evidence.decision for it in b.items],['include','defer','defer'])
+        self.assertEqual(conv.context['awaiting'],'confirm')
+
+    def test_intent_people_and_ledger_are_executed_in_order(self):
+        self.document(10);b=self.ready(self.batch());EX.build_datasheet(self.s,b)
+        b.requester=b.handler=None;self.s.commit()
+        conv=self.conversation(b,state=S.ASK_PEOPLE);S.transition(self.s,conv,S.ASK_PEOPLE,awaiting='people')
+        client=self.intent_client({'action':'people','requester':'张三','handler':'张三'},
+                                  {'action':'generate','target':'ledger'})
+        with patch('app.services.llm.get_client',return_value=client):
+            H._on_text(Channel(),self.s,conv,self.chat_message('我和经办人都是张三，就用这个名字出最终台账'))
+        self.assertEqual((b.requester,b.handler),('张三','张三'))
+        self.assertEqual(b.status,M.B_DONE)
+        self.assertTrue(Path(b.ledger_path).exists())
+        client.complete.assert_called_once()
+
+    def test_intent_ordinary_statement_clarifies_without_changing_invoice_role(self):
+        from app.services import substitute as SUB
+        b,_,invoice=self.substitute_fixture();conv=self.conversation(b);channel=Channel()
+        msg=self.chat_message('这是发票');msg.has_files=True
+        msg.attachments=[SimpleNamespace(filename=invoice.filename,fetch=lambda:b'fixture')]
+        client=self.intent_client({'action':'clarify','question':'这份发票需要作为本批替票吗？'})
+        with patch('app.services.llm.get_client',return_value=client),patch.object(ingest,'ingest_bytes',return_value=(invoice,True)):
+            H._on_files(channel,self.s,conv,msg)
+        self.assertEqual(SUB.invoice_ids(self.s,b),[])
+        self.assertIn('需要明确',str(channel.messages))
+
+    def test_intent_partial_update_is_rolled_back_when_a_target_is_invalid(self):
+        self.document(10);b=self.ready(self.batch());conv=self.conversation(b);channel=Channel()
+        before=b.items[0].detail
+        client=self.intent_client({'action':'update','updates':[{'seq':1,'detail':'不应保存'},{'seq':999,'detail':'不存在'}]})
+        with patch('app.services.llm.get_client',return_value=client):
+            H._on_text(channel,self.s,conv,self.chat_message('改第一笔和刚才说的另一笔说明'))
+        self.assertEqual(b.items[0].detail,before)
+        self.assertIn('无法确定',str(channel.messages))
+
+    def test_intent_rejects_terminal_action_before_other_steps(self):
+        self.document(10);b=self.ready(self.batch());conv=self.conversation(b);channel=Channel()
+        client=self.intent_client({'action':'generate','target':'datasheet'},
+                                  {'action':'update','all_items':True,'category':'办公费'})
+        with patch('app.services.llm.get_client',return_value=client),patch.object(H,'_export') as export:
+            H._on_text(channel,self.s,conv,self.chat_message('先生成明细表再把类别变一下'))
+        export.assert_not_called()
+        self.assertEqual(b.items[0].category,'交通费')
+        self.assertIn('本句操作未执行',str(channel.messages))
+
+    def test_intent_first_identity_confirmation_displays_current_conflict_before_resolving(self):
+        _,second=self.order_pair();b=self.ready(self.batch());conv=self.conversation(b);channel=Channel()
+        client=self.intent_client({'action':'identity','decision':'same','document_id':second.id})
+        with patch('app.services.llm.get_client',return_value=client):
+            H._on_text(channel,self.s,conv,self.chat_message('这两个截图是同一笔呀'))
+        self.assertTrue(self.s.get(M.PaymentDuplicate,second.id).conflict)
+        self.assertIn('order_review_prompt',conv.context)
+        self.assertIn('订单冲突',str(channel.messages))
+
+    def test_intent_completed_batch_cannot_be_modified_by_late_plan(self):
+        self.document(10);b=self.ready(self.batch());EX.build_ledger(self.s,b)
+        conv=self.conversation(b);channel=Channel();before=b.items[0].detail
+        client=self.intent_client({'action':'update','all_items':True,'detail':'不应修改'})
+        with patch('app.services.llm.get_client',return_value=client):
+            H._on_text(channel,self.s,conv,self.chat_message('统一换个说明吧'))
+        self.assertEqual(b.items[0].detail,before)
+        self.assertEqual(b.status,M.B_DONE)
+
+    def test_intent_caption_rejection_is_not_marked_done_by_message_handler(self):
+        b,_,invoice=self.substitute_fixture();conv=self.conversation(b);channel=Channel()
+        reactions=[];channel.react=lambda mid,emoji:reactions.append(emoji)
+        msg=self.chat_message('把这里不明确的事情都替我办好');msg.has_files=True
+        msg.attachments=[SimpleNamespace(filename=invoice.filename,fetch=lambda:b'fixture')]
+        client=SimpleNamespace(complete=Mock(side_effect=RuntimeError('offline')))
+        with patch('app.services.llm.get_client',return_value=client),patch.object(ingest,'ingest_bytes',return_value=(invoice,True)):
+            H.handle(channel,msg)
+        self.assertEqual(reactions[-1],H.EMOJI_FAIL)
+        self.assertIn('本句操作未执行',str(channel.messages))
+
+    def test_intent_replayed_message_does_not_repeat_model_or_business_action(self):
+        self.document(10);b=self.ready(self.batch());self.conversation(b);channel=Channel()
+        client=self.intent_client({'action':'update','all_items':True,'category':'办公费'})
+        msg=self.chat_message('全都归到办公支出',message_id='intent-replay')
+        with patch('app.services.llm.get_client',return_value=client):
+            H.handle(channel,msg);H.handle(channel,msg)
+        client.complete.assert_called_once()
+        self.s.expire_all()
+        self.assertEqual(b.items[0].category,'办公费')
+
+    def test_intent_natural_pair_and_unpair_use_existing_match_validation(self):
+        self.different_amount_materials();b=self.september_batch();conv=self.conversation(b);channel=Channel()
+        client=self.intent_client({'action':'pair','all_options':True})
+        with patch('app.services.llm.get_client',return_value=client):
+            H._on_text(channel,self.s,conv,self.chat_message('你列的三组都是对应的，合起来吧'))
+        self.assertEqual(len(RV.selected(b)),3)
+        self.assertFalse(RV.pending(b))
+        client=self.intent_client({'action':'unpair','seq':1})
+        with patch('app.services.llm.get_client',return_value=client):
+            H._on_text(channel,self.s,conv,self.chat_message('第一组看错了，拆开重新核对'))
+        self.assertEqual(len(b.items),4)
+        self.assertTrue(RV.pending(b))
+
+    def test_intent_plural_caption_can_designate_multiple_attached_invoices(self):
+        from app.services import substitute as SUB,material_check as MC
+        self.document(100);b=self.ready(self.batch());conv=self.conversation(b);channel=Channel()
+        docs=[self.document(50,kind=M.KIND_INVOICE) for _ in range(2)]
+        msg=self.chat_message('这两份全拿来补这批');msg.has_files=True
+        msg.attachments=[SimpleNamespace(filename=d.filename,fetch=lambda:b'fixture') for d in docs]
+        client=self.intent_client({'action':'substitute','reference':'attached','plural':True})
+        with patch('app.services.llm.get_client',return_value=client),patch.object(ingest,'ingest_bytes',side_effect=[(d,True) for d in docs]):
+            outcome=H._on_files(channel,self.s,conv,msg)
+        self.assertTrue(outcome.complete)
+        self.assertEqual(SUB.invoice_ids(self.s,b),[d.id for d in docs])
+        self.assertEqual(MC.for_batch(self.s,b)['invoice_gap_total'],0)
+
+    def test_intent_platform_file_metadata_is_not_treated_as_user_text(self):
+        from app.im.feishu.channel import FeishuChannel
+        adapter=FeishuChannel.__new__(FeishuChannel)
+        adapter._download=Mock(return_value=b'fixture')
+        document=self.document(10,kind=M.KIND_INVOICE)
+        event=SimpleNamespace(event=SimpleNamespace(sender=None,message=SimpleNamespace(
+            message_type='file',content=json.dumps({'file_key':'file-1','file_name':'这一份作为替票.pdf'}),
+            message_id='only-metadata',chat_id='void-chat',chat_type='p2p')))
+        msg=adapter._to_inbound(event)
+        self.assertEqual(msg.text,'')
+        conv=S.get_or_create(self.s,'feishu','void-chat','alice')
+        with patch('app.services.llm.get_client',side_effect=AssertionError('metadata is not user intent')) as model:
+            with patch.object(ingest,'ingest_bytes',return_value=(document,True)):
+                H._on_files(Channel(),self.s,conv,msg)
+        model.assert_not_called()
+
+    def test_intent_empty_unsupported_message_is_explained_without_model(self):
+        conv=S.get_or_create(self.s,'feishu','void-chat','alice');channel=Channel()
+        msg=self.chat_message('');msg.raw={'message_type':'merge_forward'}
+        with patch('app.services.llm.get_client',side_effect=AssertionError('unsupported type')) as model:
+            result=H._on_text(channel,self.s,conv,msg)
+        model.assert_not_called()
+        self.assertIs(result,H.UNHANDLED)
+        self.assertIn('合并转发',str(channel.messages))
+
+    def test_intent_noop_after_datasheet_keeps_file_and_confirmation_stage(self):
+        self.document(10);b=self.ready(self.batch());EX.build_datasheet(self.s,b)
+        conv=self.conversation(b,state=S.SHEET_REVIEW);previous=b.datasheet_path
+        client=self.intent_client({'action':'update','all_items':True,'category':'交通费'})
+        with patch('app.services.llm.get_client',return_value=client):
+            H._on_text(Channel(),self.s,conv,self.chat_message('全归交通这一类'))
+        self.assertEqual(conv.state,S.SHEET_REVIEW)
+        self.assertEqual(b.datasheet_path,previous)
+        client=self.intent_client({'action':'confirm'})
+        with patch('app.services.llm.get_client',return_value=client):
+            H._on_text(Channel(),self.s,conv,self.chat_message('那继续吧'))
+        self.assertEqual(b.status,M.B_DONE)
+
+    def test_intent_model_request_releases_database_transaction(self):
+        self.document(10);b=self.ready(self.batch());conv=self.conversation(b)
+        observed=[]
+        def complete(*args,**kwargs):
+            observed.append(self.s.in_transaction())
+            return json.dumps({'actions':[{'action':'inspect','topic':'materials'}]})
+        with patch('app.services.llm.get_client',return_value=SimpleNamespace(complete=complete)):
+            H._on_text(Channel(),self.s,conv,self.chat_message('现在还差什么材料'))
+        self.assertEqual(observed,[False])
+
+    def test_intent_offline_fallback_still_rejects_stale_snapshot(self):
+        self.document(10);b=self.ready(self.batch());b.items[0].category='办公费';self.s.commit()
+        conv=self.conversation(b);channel=Channel()
+        def fail(*args,**kwargs):
+            b.items[0].detail='等待期间改变';self.s.commit()
+            raise RuntimeError('offline')
+        with patch('app.services.llm.get_client',return_value=SimpleNamespace(complete=fail)):
+            H._on_text(channel,self.s,conv,self.chat_message('都是交通费'))
+        self.assertEqual(b.items[0].category,'办公费')
+        self.assertIn('发生变化',str(channel.messages))
+
+    def test_intent_unavailable_attachment_type_is_explained_without_model(self):
+        conv=S.get_or_create(self.s,'feishu','void-chat','alice');channel=Channel()
+        msg=self.chat_message('');msg.raw={'message_type':'file'}
+        with patch('app.services.llm.get_client',side_effect=AssertionError('empty failed attachment')) as model:
+            result=H._on_text(channel,self.s,conv,msg)
+        model.assert_not_called()
+        self.assertIs(result,H.UNHANDLED)
+        self.assertIn('取不出可用的单据',str(channel.messages))
+
     def test_void_preserves_records_originals_and_restores_materials(self):
         from app.services.batch_lifecycle import void_batch
         a=self.document(10);b=self.document(20,self.now+timedelta(hours=1));c=self.document(30,self.now+timedelta(hours=2))
@@ -1681,7 +2131,7 @@ class RegressionTests(unittest.TestCase):
             self.assertIn('已经是交通费',str(channel.messages[-1]))
             self.assertEqual(before,[(it.detail,it.category) for it in b.items])
             self.assertEqual(b.datasheet_path,'previous.xlsx')
-            model.assert_not_called()
+            self.assertEqual(model.call_count,4)  # 四条文字均先尝试统一理解，离线时使用明确指令降级。
         self.assertEqual(conv.state,S.CONFIRMING)
         self.assertEqual(b.status,M.B_DRAFT)
         self.assertTrue(all(word not in it.detail for it in b.items for word in ['通勤','客户拜访','出差']))
